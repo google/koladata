@@ -14,11 +14,14 @@
 //
 #include "koladata/adoption_utils.h"
 
+#include <cstddef>
 #include <optional>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "absl/base/nullability.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
@@ -40,6 +43,25 @@
 
 namespace koladata {
 
+namespace {
+
+struct ItemGroupKey {
+  const DataBag* bag;
+  internal::DataItem schema;
+
+  bool operator==(const ItemGroupKey& other) const {
+    return bag == other.bag && internal::DataItem::Eq()(schema, other.schema);
+  }
+
+  template <typename H>
+  friend H AbslHashValue(H h, const ItemGroupKey& key) {
+    return H::combine(std::move(h), key.bag,
+                      internal::DataItem::Hash()(key.schema));
+  }
+};
+
+}  // namespace
+
 absl::Status AdoptionQueue::AdoptInto(DataBag& db) const {
   arolla::profiling::TraceMe traceme("::koladata::AdoptionQueue::AdoptInto");
   absl::flat_hash_set<const DataBag*> visited_bags{&db};
@@ -53,15 +75,12 @@ absl::Status AdoptionQueue::AdoptInto(DataBag& db) const {
                                     /*allow_schema_conflicts=*/false))
         .With(KodaErrorCausedByMergeConflictError(db.Freeze(), other_db));
   }
-  for (const DataSlice& slice : slices_to_merge_) {
-    if (visited_bags.contains(slice.GetBag().get())) {
-      continue;
-    }
+  auto extract_and_merge = [&](const DataSlice& slice) -> absl::Status {
     ASSIGN_OR_RETURN(DataSlice extracted_slice,
                      extract_utils_internal::Extract(slice));
     const auto& extracted_db = extracted_slice.GetBag();
     if (extracted_db == nullptr) {
-      continue;
+      return absl::OkStatus();
     }
     // NOTE: Consider moving the cancellation check into db.MergeInplace().
     RETURN_IF_ERROR(arolla::CheckCancellation());
@@ -69,6 +88,67 @@ absl::Status AdoptionQueue::AdoptInto(DataBag& db) const {
                                     /*allow_data_conflicts=*/false,
                                     /*allow_schema_conflicts=*/false))
         .With(KodaErrorCausedByMergeConflictError(db.Freeze(), extracted_db));
+    return absl::OkStatus();
+  };
+
+  if (slices_to_merge_.size() <= 1) {
+    for (const DataSlice& slice : slices_to_merge_) {
+      if (!visited_bags.contains(slice.GetBag().get())) {
+        RETURN_IF_ERROR(extract_and_merge(slice));
+      }
+    }
+    return absl::OkStatus();
+  }
+
+  // Batch non-whole DataItems sharing the same (DataBag*, schema) into a single
+  // Extract + MergeInplace call. Keep `item_groups` separate from
+  // `item_group_indices` to preserve deterministic group order for merge and
+  // conflict errors.
+  absl::flat_hash_map<ItemGroupKey, size_t> item_group_indices;
+  std::vector<std::vector<const DataSlice*>> item_groups;
+  for (const DataSlice& slice : slices_to_merge_) {
+    if (visited_bags.contains(slice.GetBag().get())) {
+      continue;
+    }
+    if (slice.is_item()) {
+      ItemGroupKey key{.bag = slice.GetBag().get(),
+                       .schema = slice.GetSchemaImpl()};
+      auto [it, inserted] =
+          item_group_indices.try_emplace(std::move(key), item_groups.size());
+      if (inserted) {
+        item_groups.push_back({&slice});
+      } else {
+        item_groups[it->second].push_back(&slice);
+      }
+    } else {
+      RETURN_IF_ERROR(extract_and_merge(slice));
+    }
+  }
+  for (const std::vector<const DataSlice*>& items : item_groups) {
+    if (items.size() == 1) {
+      RETURN_IF_ERROR(extract_and_merge(*items[0]));
+      continue;
+    }
+    std::vector<internal::ObjectId> object_ids;
+    object_ids.reserve(items.size());
+    for (const DataSlice* item_slice : items) {
+      if (item_slice->item().holds_value<internal::ObjectId>()) {
+        object_ids.push_back(item_slice->item().value<internal::ObjectId>());
+      }
+    }
+    if (object_ids.empty()) {
+      // Preserves schema extraction when all items are missing/primitives and
+      // hits the O(1) DataItem fast path when schema is not an ObjectId.
+      RETURN_IF_ERROR(extract_and_merge(*items[0]));
+    } else {
+      ASSIGN_OR_RETURN(
+          DataSlice batched_slice,
+          DataSlice::CreateWithFlatShape(
+              internal::DataSliceImpl::Create(
+                  arolla::CreateFullDenseArray(std::move(object_ids))),
+              items[0]->GetSchemaImpl(), items[0]->GetBag()));
+      RETURN_IF_ERROR(extract_and_merge(batched_slice));
+    }
   }
   return absl::OkStatus();
 }

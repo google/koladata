@@ -40,6 +40,7 @@
 #include "arolla/dense_array/bitmap.h"
 #include "arolla/dense_array/dense_array.h"
 #include "arolla/memory/buffer.h"
+#include "arolla/qtype/qtype_traits.h"
 #include "arolla/util/repr.h"
 #include "arolla/util/unit.h"
 #include "koladata/adoption_utils.h"
@@ -240,7 +241,9 @@ struct BulkObjects {
 
 // Python values of a list, grouped by kind for the conversion in bulk.
 struct BulkGroups {
-  BulkGroup primitives;
+  // Primitives and DataItems (converted together via DataSliceFromPyFlatList
+  // so DataItems share one EmbeddingDataBag).
+  BulkGroup primitives_and_items;
   BulkGroup lists;
   BulkGroup dicts;
   // One group per message type, because FromProtoObjects requires messages of
@@ -439,8 +442,8 @@ class FromPyConverter {
 
   // Converts the elements of `py_objects` that can be converted in bulk with
   // OBJECT schema, and inserts them into `bldr` (in an enqueued task, so `bldr`
-  // must outlive it). The elements are grouped by kind (primitives, lists,
-  // dicts, objects and protos of each type), and each group is converted
+  // must outlive it). The elements are grouped by kind (primitives/DataItems,
+  // lists, dicts, objects and protos of each type), and each group is converted
   // together. Compared to converting the elements one by one, the lists /
   // dicts / objects of a group are allocated together, which is faster and
   // results in a more compact DataBag.
@@ -471,7 +474,7 @@ class FromPyConverter {
     executor.Enqueue([this, &bldr,
                       groups = std::move(groups)]() -> absl::Status {
       for (const BulkGroup* group :
-           {&groups->primitives, &groups->lists, &groups->dicts}) {
+           {&groups->primitives_and_items, &groups->lists, &groups->dicts}) {
         if (group->result.has_value()) {
           RETURN_IF_ERROR(
               InsertConverted(group->indices, *group->result, bldr));
@@ -492,17 +495,22 @@ class FromPyConverter {
 
   // Adds `py_obj` at position `index` to the matching group of `groups`.
   //
-  // Returns false if `py_obj` has to be converted one by one instead: DataItems
-  // (that may need adoption and schema embedding), unsupported values (to
-  // report errors consistently), or objects with multiple references and
-  // cycles.
+  // Returns false if `py_obj` has to be converted one by one instead:
+  // non-DataItem QValues (to report errors consistently), unsupported values,
+  // or objects with multiple references and cycles.
   absl::StatusOr<bool> AddToBulkGroups(size_t index, PyObject* py_obj,
                                        BulkGroups& groups) {
     if (arolla::python::IsPyQValueInstance(py_obj)) {
+      const auto& typed_value = arolla::python::UnsafeUnwrapPyQValue(py_obj);
+      if (typed_value.GetType() == arolla::GetQType<DataSlice>() &&
+          typed_value.UnsafeAs<DataSlice>().is_item()) {
+        groups.primitives_and_items.Add(index, py_obj);
+        return true;
+      }
       return false;
     }
     if (IsPyScalarOrQValueObject(py_obj)) {
-      groups.primitives.Add(index, py_obj);
+      groups.primitives_and_items.Add(index, py_obj);
       return true;
     }
     // Fall back to 1-by-1 DFS on repeated containers (after converting the
@@ -550,11 +558,12 @@ class FromPyConverter {
       return DataSlice::JaggedShape::FlatFromSize(py_objects.size());
     };
     const std::optional<DataSlice>& schema = GetObjectSchemaSlice();
-    if (!groups.primitives.indices.empty()) {
-      RETURN_IF_ERROR(ConvertImpl(groups.primitives.py_objects,
-                                  shape(groups.primitives.py_objects), schema,
+    if (!groups.primitives_and_items.indices.empty()) {
+      RETURN_IF_ERROR(ConvertImpl(groups.primitives_and_items.py_objects,
+                                  shape(groups.primitives_and_items.py_objects),
+                                  schema,
                                   /*itemid=*/std::nullopt, cur_depth, executor,
-                                  groups.primitives.result,
+                                  groups.primitives_and_items.result,
                                   /*computing_object=*/true));
     }
     if (!groups.lists.indices.empty()) {
@@ -787,7 +796,7 @@ class FromPyConverter {
   // whole list of objects at a certain depth together. With OBJECT schema,
   // elements at a given depth are grouped by kind and converted in bulk when
   // possible, falling back to 1-by-1 DFS when `itemid` is specified, for
-  // DataItems, or for repeated containers.
+  // non-DataItem QValues, or for repeated containers.
   //
   // `cur_shape` is used to support `from_dim` argument: if it is specified
   // (non-empty), it will be used as the shape of the resulting DataSlice.

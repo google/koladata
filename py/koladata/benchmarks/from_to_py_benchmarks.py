@@ -626,6 +626,29 @@ def from_py_list_of_obj_primitives(state):
 
 
 @google_benchmark.register
+@google_benchmark.option.arg_names(['dict_as_obj'])
+@google_benchmark.option.args_product([[0, 1]])
+def from_py_1k_data_items_in_containers(state):
+  dict_as_obj = bool(state.range(0))
+  schema = kd.named_schema('Item', x=kd.INT32)
+  items_ds = kd.new(schema=schema, x=kd.slice(list(range(1000))))
+  rows = [{'id': i, 'item': items_ds.S[i]} for i in range(1000)]
+  while state:
+    _ = kd.from_py(
+        rows, schema=kd.OBJECT, dict_as_obj=dict_as_obj, from_dim=1
+    )
+
+
+@google_benchmark.register
+def from_py_1k_data_items_flat(state):
+  schema = kd.named_schema('Item', x=kd.INT32)
+  items_ds = kd.new(schema=schema, x=kd.slice(list(range(1000))))
+  py_items = [items_ds.S[i] for i in range(1000)]
+  while state:
+    _ = kd.from_py(py_items, schema=kd.OBJECT, from_dim=1)
+
+
+@google_benchmark.register
 @google_benchmark.option.arg_names(['schema'])
 @google_benchmark.option.args_product([[0, 3]])
 def from_py_itemid(state):

@@ -40,7 +40,11 @@ class AdoptionQueue {
   // be mutated before calling `AdoptInto` or `GetCommonOrMergedDb`.
   void Add(const DataSlice& slice) {
     if (slice.GetBag() != nullptr) {
-      slices_to_merge_.emplace_back(slice);
+      if (slice.IsWhole()) {
+        bags_to_merge_.push_back(slice.GetBag());
+      } else {
+        slices_to_merge_.emplace_back(slice);
+      }
     }
   }
 

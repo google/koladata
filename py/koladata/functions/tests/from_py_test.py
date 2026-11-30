@@ -3020,6 +3020,58 @@ assigned schema: ENTITY(a=FLOAT32)"""),
     finally:
       t.join()
 
+  def test_bulk_data_items_in_object_containers(self):
+    bag = object_factories.mutable_bag()
+    schema = bag.named_schema('Item', x=schema_constants.INT32)
+    items_ds = bag.new(schema=schema, x=ds(list(range(200))))
+    py_items = [items_ds.S[i] for i in range(200)]
+
+    obj_ds = from_py(
+        [{'id': i, 'item': py_items[i]} for i in range(200)],
+        schema=schema_constants.OBJECT,
+        from_dim=1,
+    )
+    self.assertEqual(obj_ds['item'].x.to_py(), list(range(200)))
+
+    # Exercise `groups.objects` bulk path (`dict_as_obj=True`).
+    objs_ds = from_py(
+        [{'id': i, 'item': py_items[i]} for i in range(200)],
+        schema=schema_constants.OBJECT,
+        dict_as_obj=True,
+        from_dim=1,
+    )
+    self.assertEqual(objs_ds.item.x.to_py(), list(range(200)))
+
+    # Repeated and mixed with primitives in a single OBJECT list.
+    mixed = from_py(
+        [py_items[0], 42, None, py_items[0], py_items[1]],
+        schema=schema_constants.OBJECT,
+    )
+    self.assertEqual(mixed[0].x.to_py(), 0)
+    self.assertEqual(mixed[1].to_py(), 42)
+    self.assertIsNone(mixed[2].to_py())
+    self.assertEqual(mixed[3].x.to_py(), 0)
+    self.assertEqual(mixed[4].x.to_py(), 1)
+
+    # Same entity with two different struct schemas in one OBJECT container must
+    # still raise a schema conflict error when sharing an EmbeddingDataBag.
+    schema_alt = bag.named_schema('ItemAlt', x=schema_constants.INT32)
+    same_id_other_schema = bag.new(
+        itemid=kd.get_itemid(py_items[0]), schema=schema_alt, x=0
+    )
+    with self.assertRaisesRegex(ValueError, 'existing schema.*differs'):
+      from_py(
+          [py_items[0], same_id_other_schema],
+          schema=schema_constants.OBJECT,
+      )
+
+    # Non-DataItem QValues fall back to 1-by-1 conversion and still report the
+    # expected error in multi-element OBJECT containers.
+    with self.assertRaisesRegex(
+        ValueError, 'python object can only contain DataItems'
+    ):
+      from_py([py_items[0], ds([1, 2])], schema=schema_constants.OBJECT)
+
 
 if __name__ == '__main__':
   absltest.main()

@@ -14,7 +14,10 @@
 //
 #include "koladata/adoption_utils.h"
 
+#include <cstddef>
 #include <optional>
+#include <utility>
+#include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -241,6 +244,235 @@ TEST(AdoptionQueueTest, Extraction) {
               IsOkAndHolds(internal::DataItem(21)));
   EXPECT_THAT(db3->GetImpl().GetAttr(obj22, "a"),
               IsOkAndHolds(internal::DataItem()));  // Not extracted.
+}
+
+TEST(AdoptionQueueTest, BatchedDataItemsFromSameBag) {
+  auto db1 = DataBag::EmptyMutable();
+  ASSERT_OK_AND_ASSIGN(
+      DataSlice schema1,
+      CreateEntitySchema(db1, {"a"}, {test::Schema(schema::kInt32)}));
+  ASSERT_OK_AND_ASSIGN(
+      DataSlice schema2,
+      CreateEntitySchema(db1, {"b"}, {test::Schema(schema::kInt32)}));
+  ASSERT_OK_AND_ASSIGN(auto& db1_impl, db1->GetMutableImpl());
+
+  AdoptionQueue adoption_queue;
+  std::vector<internal::DataItem> kept1;
+  std::vector<internal::DataItem> skipped1;
+  for (int i = 0; i < 200; ++i) {
+    internal::DataItem obj(internal::AllocateSingleObject());
+    ASSERT_OK(db1_impl.SetAttr(obj, "a", internal::DataItem(i)));
+    if (i % 2 == 0) {
+      ASSERT_OK_AND_ASSIGN(DataSlice item,
+                           DataSlice::Create(obj, schema1.item(), db1));
+      adoption_queue.Add(item);
+      // Duplicate addition should be deduplicated cleanly.
+      adoption_queue.Add(item);
+      kept1.push_back(obj);
+    } else {
+      skipped1.push_back(obj);
+    }
+  }
+  internal::DataItem obj2(internal::AllocateSingleObject());
+  ASSERT_OK(db1_impl.SetAttr(obj2, "b", internal::DataItem(42)));
+  ASSERT_OK_AND_ASSIGN(DataSlice item2,
+                       DataSlice::Create(obj2, schema2.item(), db1));
+  ASSERT_OK_AND_ASSIGN(
+      DataSlice missing2,
+      DataSlice::Create(internal::DataItem(), schema2.item(), db1));
+  adoption_queue.Add(item2);
+  adoption_queue.Add(missing2);
+
+  auto dst_db = DataBag::EmptyMutable();
+  ASSERT_OK(adoption_queue.AdoptInto(*dst_db));
+
+  for (size_t i = 0; i < kept1.size(); ++i) {
+    EXPECT_THAT(dst_db->GetImpl().GetAttr(kept1[i], "a"),
+                IsOkAndHolds(internal::DataItem(static_cast<int>(i * 2))));
+  }
+  for (const auto& obj : skipped1) {
+    EXPECT_THAT(dst_db->GetImpl().GetAttr(obj, "a"),
+                IsOkAndHolds(internal::DataItem()));
+  }
+  EXPECT_THAT(dst_db->GetImpl().GetAttr(obj2, "b"),
+              IsOkAndHolds(internal::DataItem(42)));
+}
+
+TEST(AdoptionQueueTest, BatchedDataItemsAllMissingExtractsSchema) {
+  auto db1 = DataBag::EmptyMutable();
+  ASSERT_OK_AND_ASSIGN(
+      DataSlice schema1,
+      CreateEntitySchema(db1, {"a"}, {test::Schema(schema::kInt32)}));
+  ASSERT_OK_AND_ASSIGN(
+      DataSlice missing1,
+      DataSlice::Create(internal::DataItem(), schema1.item(), db1));
+  ASSERT_OK_AND_ASSIGN(
+      DataSlice missing2,
+      DataSlice::Create(internal::DataItem(), schema1.item(), db1));
+
+  AdoptionQueue adoption_queue;
+  adoption_queue.Add(missing1);
+  adoption_queue.Add(missing2);
+
+  auto dst_db = DataBag::EmptyMutable();
+  ASSERT_OK(adoption_queue.AdoptInto(*dst_db));
+  EXPECT_THAT(dst_db->GetImpl().GetSchemaAttr(schema1.item(), "a"),
+              IsOkAndHolds(internal::DataItem(schema::kInt32)));
+}
+
+TEST(AdoptionQueueTest, BatchedDataItemsObjectSchemaMixedPrimitivesAndObjects) {
+  auto db1 = DataBag::EmptyMutable();
+  ASSERT_OK_AND_ASSIGN(
+      DataSlice schema1,
+      CreateEntitySchema(db1, {"a"}, {test::Schema(schema::kInt32)}));
+  ASSERT_OK_AND_ASSIGN(auto& db1_impl, db1->GetMutableImpl());
+  internal::DataItem obj1(internal::AllocateSingleObject());
+  internal::DataItem obj2(internal::AllocateSingleObject());
+  internal::DataItem skipped(internal::AllocateSingleObject());
+  for (auto [obj, val] : std::vector<std::pair<internal::DataItem, int>>{
+           {obj1, 1}, {obj2, 2}, {skipped, 3}}) {
+    ASSERT_OK(db1_impl.SetAttr(obj, schema::kSchemaAttr, schema1.item()));
+    ASSERT_OK(db1_impl.SetAttr(obj, "a", internal::DataItem(val)));
+  }
+
+  ASSERT_OK_AND_ASSIGN(
+      DataSlice item_obj1,
+      DataSlice::Create(obj1, internal::DataItem(schema::kObject), db1));
+  ASSERT_OK_AND_ASSIGN(
+      DataSlice item_obj2,
+      DataSlice::Create(obj2, internal::DataItem(schema::kObject), db1));
+  ASSERT_OK_AND_ASSIGN(
+      DataSlice item_prim,
+      DataSlice::Create(internal::DataItem(99),
+                        internal::DataItem(schema::kObject), db1));
+  ASSERT_OK_AND_ASSIGN(
+      DataSlice item_missing,
+      DataSlice::Create(internal::DataItem(),
+                        internal::DataItem(schema::kObject), db1));
+
+  AdoptionQueue adoption_queue;
+  adoption_queue.Add(item_prim);
+  adoption_queue.Add(item_missing);
+  adoption_queue.Add(item_obj1);
+  adoption_queue.Add(item_obj1);
+  adoption_queue.Add(item_obj2);
+
+  auto dst_db = DataBag::EmptyMutable();
+  ASSERT_OK(adoption_queue.AdoptInto(*dst_db));
+  EXPECT_THAT(dst_db->GetImpl().GetAttr(obj1, "a"),
+              IsOkAndHolds(internal::DataItem(1)));
+  EXPECT_THAT(dst_db->GetImpl().GetAttr(obj2, "a"),
+              IsOkAndHolds(internal::DataItem(2)));
+  EXPECT_THAT(dst_db->GetImpl().GetAttr(skipped, "a"),
+              IsOkAndHolds(internal::DataItem()));
+}
+
+TEST(AdoptionQueueTest, BatchedDataItemsMergeConflict) {
+  auto db1 = DataBag::EmptyMutable();
+  ASSERT_OK_AND_ASSIGN(
+      DataSlice schema1,
+      CreateEntitySchema(db1, {"a"}, {test::Schema(schema::kInt32)}));
+  ASSERT_OK_AND_ASSIGN(auto& db1_impl, db1->GetMutableImpl());
+  internal::DataItem obj1(internal::AllocateSingleObject());
+  internal::DataItem obj2(internal::AllocateSingleObject());
+  ASSERT_OK(db1_impl.SetAttr(obj1, "a", internal::DataItem(1)));
+  ASSERT_OK(db1_impl.SetAttr(obj2, "a", internal::DataItem(2)));
+
+  auto dst_db = DataBag::EmptyMutable();
+  ASSERT_OK_AND_ASSIGN(auto& dst_impl, dst_db->GetMutableImpl());
+  ASSERT_OK(dst_impl.SetAttr(obj2, "a", internal::DataItem(999)));
+
+  ASSERT_OK_AND_ASSIGN(DataSlice item1,
+                       DataSlice::Create(obj1, schema1.item(), db1));
+  ASSERT_OK_AND_ASSIGN(DataSlice item2,
+                       DataSlice::Create(obj2, schema1.item(), db1));
+  AdoptionQueue adoption_queue;
+  adoption_queue.Add(item1);
+  adoption_queue.Add(item2);
+
+  EXPECT_THAT(adoption_queue.AdoptInto(*dst_db),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("cannot merge DataBags due to an exception")));
+}
+
+TEST(AdoptionQueueTest, BatchedDataItemsMixedWithRank1Slice) {
+  auto db1 = DataBag::EmptyMutable();
+  ASSERT_OK_AND_ASSIGN(
+      DataSlice schema1,
+      CreateEntitySchema(db1, {"a"}, {test::Schema(schema::kInt32)}));
+  ASSERT_OK_AND_ASSIGN(auto& db1_impl, db1->GetMutableImpl());
+  internal::DataItem obj1(internal::AllocateSingleObject());
+  internal::DataItem obj2(internal::AllocateSingleObject());
+  internal::DataItem obj3(internal::AllocateSingleObject());
+  internal::DataItem skipped(internal::AllocateSingleObject());
+  ASSERT_OK(db1_impl.SetAttr(obj1, "a", internal::DataItem(1)));
+  ASSERT_OK(db1_impl.SetAttr(obj2, "a", internal::DataItem(2)));
+  ASSERT_OK(db1_impl.SetAttr(obj3, "a", internal::DataItem(3)));
+  ASSERT_OK(db1_impl.SetAttr(skipped, "a", internal::DataItem(4)));
+
+  ASSERT_OK_AND_ASSIGN(DataSlice item1,
+                       DataSlice::Create(obj1, schema1.item(), db1));
+  ASSERT_OK_AND_ASSIGN(DataSlice item2,
+                       DataSlice::Create(obj2, schema1.item(), db1));
+  ASSERT_OK_AND_ASSIGN(
+      DataSlice rank1_slice,
+      DataSlice::CreateWithFlatShape(internal::DataSliceImpl::Create({obj3}),
+                                     schema1.item(), db1));
+
+  AdoptionQueue adoption_queue;
+  adoption_queue.Add(item1);
+  adoption_queue.Add(rank1_slice);
+  adoption_queue.Add(item2);
+
+  auto dst_db = DataBag::EmptyMutable();
+  ASSERT_OK(adoption_queue.AdoptInto(*dst_db));
+  EXPECT_THAT(dst_db->GetImpl().GetAttr(obj1, "a"),
+              IsOkAndHolds(internal::DataItem(1)));
+  EXPECT_THAT(dst_db->GetImpl().GetAttr(obj2, "a"),
+              IsOkAndHolds(internal::DataItem(2)));
+  EXPECT_THAT(dst_db->GetImpl().GetAttr(obj3, "a"),
+              IsOkAndHolds(internal::DataItem(3)));
+  EXPECT_THAT(dst_db->GetImpl().GetAttr(skipped, "a"),
+              IsOkAndHolds(internal::DataItem()));
+}
+
+TEST(AdoptionQueueTest, BatchedDataItemsWithWholeSliceFromSameBag) {
+  auto db1 = DataBag::EmptyMutable();
+  ASSERT_OK_AND_ASSIGN(
+      DataSlice schema1,
+      CreateEntitySchema(db1, {"a"}, {test::Schema(schema::kInt32)}));
+  ASSERT_OK_AND_ASSIGN(auto& db1_impl, db1->GetMutableImpl());
+  internal::DataItem obj1(internal::AllocateSingleObject());
+  internal::DataItem obj2(internal::AllocateSingleObject());
+  internal::DataItem extra_in_db1(internal::AllocateSingleObject());
+  ASSERT_OK(db1_impl.SetAttr(obj1, "a", internal::DataItem(1)));
+  ASSERT_OK(db1_impl.SetAttr(obj2, "a", internal::DataItem(2)));
+  ASSERT_OK(db1_impl.SetAttr(extra_in_db1, "a", internal::DataItem(99)));
+  db1->UnsafeMakeImmutable();
+
+  ASSERT_OK_AND_ASSIGN(DataSlice non_whole_item,
+                       DataSlice::Create(obj1, schema1.item(), db1));
+  ASSERT_OK_AND_ASSIGN(
+      DataSlice whole_item,
+      DataSlice::Create(obj2, schema1.item(), db1,
+                        DataSlice::Wholeness::kWhole));
+  ASSERT_FALSE(non_whole_item.IsWhole());
+  ASSERT_TRUE(whole_item.IsWhole());
+
+  // Add the non-whole item before the whole slice from the same bag; routing
+  // whole slices to `bags_to_merge_` merges the entire bag once.
+  AdoptionQueue adoption_queue;
+  adoption_queue.Add(non_whole_item);
+  adoption_queue.Add(whole_item);
+
+  auto dst_db = DataBag::EmptyMutable();
+  ASSERT_OK(adoption_queue.AdoptInto(*dst_db));
+  EXPECT_THAT(dst_db->GetImpl().GetAttr(obj1, "a"),
+              IsOkAndHolds(internal::DataItem(1)));
+  EXPECT_THAT(dst_db->GetImpl().GetAttr(obj2, "a"),
+              IsOkAndHolds(internal::DataItem(2)));
+  EXPECT_THAT(dst_db->GetImpl().GetAttr(extra_in_db1, "a"),
+              IsOkAndHolds(internal::DataItem(99)));
 }
 
 TEST(AdoptStubTest, Entity) {
