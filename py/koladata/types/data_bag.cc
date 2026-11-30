@@ -1970,15 +1970,18 @@ Returns:
     {nullptr} /* sentinel */
 };
 
-PyTypeObject* InitPyDataBagType() {
+// Creates and initializes PyTypeObject for Python DataBag class. Returns a new
+// reference, or nullptr and sets a Python exception on failure.
+PyTypeObject* absl_nullable CreatePyDataBagType() {
   arolla::python::DCheckPyGIL();
   ImportNativeProtoCasters();
-  PyTypeObject* py_qvalue_type = arolla::python::PyQValueType();
+  auto py_qvalue_type = arolla::python::PyObjectPtr::Own(
+      reinterpret_cast<PyObject*>(arolla::python::PyQValueType()));
   if (py_qvalue_type == nullptr) {
     return nullptr;
   }
   PyType_Slot slots[] = {
-      {Py_tp_base, py_qvalue_type},
+      {Py_tp_base, py_qvalue_type.get()},
       // NOTE: For now there is no need for alloc/dealloc, as everything is
       // handled by PyQValueObject's dealloc method.
       {Py_tp_methods, kPyDataBag_methods},
@@ -1991,20 +1994,33 @@ PyTypeObject* InitPyDataBagType() {
       .slots = slots,
   };
 
-  PyObject* qvalue_subtype = PyType_FromSpec(&spec);
-  if (!arolla::python::RegisterPyQValueSpecializationByQType(
-          arolla::GetQType<DataBagPtr>(), qvalue_subtype)) {
+  auto qvalue_subtype =
+      arolla::python::PyObjectPtr::Own(PyType_FromSpec(&spec));
+  if (qvalue_subtype == nullptr ||
+      !arolla::python::RegisterPyQValueSpecializationByQType(
+          arolla::GetQType<DataBagPtr>(), qvalue_subtype.get())) {
     return nullptr;
   }
-  return reinterpret_cast<PyTypeObject*>(qvalue_subtype);
+  return reinterpret_cast<PyTypeObject*>(qvalue_subtype.release());
 }
+
+PyTypeObject* absl_nullable g_py_data_bag_type = nullptr;  // Never freed.
 
 }  // namespace
 
-PyTypeObject* absl_nullable PyDataBag_Type() {
+bool InitPyDataBagType() {
   arolla::python::DCheckPyGIL();
-  static PyTypeObject* type = InitPyDataBagType();
-  return type;
+  if (g_py_data_bag_type == nullptr) {
+    g_py_data_bag_type = CreatePyDataBagType();
+  }
+  return g_py_data_bag_type != nullptr;
+}
+
+PyTypeObject* absl_nonnull PyDataBag_Type() {
+  arolla::python::DCheckPyGIL();
+  CHECK(g_py_data_bag_type != nullptr)
+      << "InitPyDataBagType() has not been called";
+  return g_py_data_bag_type;
 }
 
 PyObject* absl_nullable PyDataBagModule_exactly_equal(PyObject* /*module*/,

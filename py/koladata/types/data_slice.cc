@@ -1397,14 +1397,16 @@ PyGetSetDef kPyDataSlice_getset[] = {
 };
 
 // Creates and initializes PyTypeObject for Python DataSlice class.
-PyTypeObject* InitPyDataSliceType() {
+// Returns a new reference, or nullptr and sets a Python exception on failure.
+PyTypeObject* absl_nullable CreatePyDataSliceType() {
   arolla::python::DCheckPyGIL();
-  PyTypeObject* py_qvalue_type = arolla::python::PyQValueType();
+  auto py_qvalue_type = arolla::python::PyObjectPtr::Own(
+      reinterpret_cast<PyObject*>(arolla::python::PyQValueType()));
   if (py_qvalue_type == nullptr) {
     return nullptr;
   }
   PyType_Slot slots[] = {
-      {Py_tp_base, py_qvalue_type},
+      {Py_tp_base, py_qvalue_type.get()},
       // NOTE: For now there is no need for alloc/dealloc, as everything is
       // handled by PyQValueObject's dealloc method.
       {Py_tp_getattro, (void*)PyDataSlice_getattro},
@@ -1425,24 +1427,39 @@ PyTypeObject* InitPyDataSliceType() {
       .slots = slots,
   };
 
-  PyObject* qvalue_subtype = PyType_FromSpec(&spec);
+  auto qvalue_subtype =
+      arolla::python::PyObjectPtr::Own(PyType_FromSpec(&spec));
+  if (qvalue_subtype == nullptr) {
+    return nullptr;
+  }
   // NOTE: Registering the DataSlice base class specialization by QType, so that
   // we can have a fallback for subclasses in unit tests for which we do not
   // need to register all QValue specializations, but still require this not to
   // be just a QValue.
   if (!arolla::python::RegisterPyQValueSpecializationByQType(
-          arolla::GetQType<DataSlice>(), qvalue_subtype)) {
+          arolla::GetQType<DataSlice>(), qvalue_subtype.get())) {
     return nullptr;
   }
-  return reinterpret_cast<PyTypeObject*>(qvalue_subtype);
+  return reinterpret_cast<PyTypeObject*>(qvalue_subtype.release());
 }
+
+PyTypeObject* absl_nullable g_py_data_slice_type = nullptr;  // Never freed.
 
 }  // namespace
 
-PyTypeObject* absl_nullable PyDataSlice_Type() {
+bool InitPyDataSliceType() {
   arolla::python::DCheckPyGIL();
-  static PyTypeObject* type = InitPyDataSliceType();
-  return type;
+  if (g_py_data_slice_type == nullptr) {
+    g_py_data_slice_type = CreatePyDataSliceType();
+  }
+  return g_py_data_slice_type != nullptr;
+}
+
+PyTypeObject* absl_nonnull PyDataSlice_Type() {
+  arolla::python::DCheckPyGIL();
+  CHECK(g_py_data_slice_type != nullptr)
+      << "InitPyDataSliceType() has not been called";
+  return g_py_data_slice_type;
 }
 
 // data_slice_py_ext module methods

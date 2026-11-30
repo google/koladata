@@ -17,10 +17,19 @@
 
 #include <Python.h>
 
+#include "absl/base/nullability.h"
+
 namespace koladata::python {
 
-// Returns a PyType of Python DataItem.
-PyTypeObject* PyDataItem_Type();
+// Initialises the Python DataItem type (no-op if already initialised). Returns
+// false and sets a Python exception on failure.
+[[nodiscard]] bool InitPyDataItemType();
+
+// Returns a borrowed reference to the Python DataItem type.
+//
+// Precondition: InitPyDataItemType() has succeeded, e.g. because
+// the data_item_py_ext module has been imported.
+PyTypeObject* absl_nonnull PyDataItem_Type();
 
 }  // namespace koladata::python
 

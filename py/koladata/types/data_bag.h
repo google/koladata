@@ -21,13 +21,21 @@
 
 namespace koladata::python {
 
-// Returns a PyType of PyDataBagObject(s).
-PyTypeObject* absl_nullable PyDataBag_Type();
+// Initialises the Python DataBag type (no-op if already initialised). Returns
+// false and sets a Python exception on failure.
+[[nodiscard]] bool InitPyDataBagType();
+
+// Returns a borrowed reference to the Python DataBag type.
+//
+// Precondition: InitPyDataBagType() has succeeded, e.g. because
+// the data_bag_py_ext module has been imported.
+PyTypeObject* absl_nonnull PyDataBag_Type();
 
 // Returns True if `a` and `b` are exactly equal DataBags or if both are
 // NullDataBags.
-PyObject* absl_nullable PyDataBagModule_exactly_equal(
-    PyObject* /*module*/, PyObject* const* args, Py_ssize_t nargs);
+PyObject* absl_nullable PyDataBagModule_exactly_equal(PyObject* /*module*/,
+                                                      PyObject* const* args,
+                                                      Py_ssize_t nargs);
 
 // Returns True if `a` and `b` have equivalent contents after merging fallbacks,
 // or if both are NullDataBags.

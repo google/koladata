@@ -140,6 +140,7 @@ koladata_py_extension(
     pytype_srcs = ["data_slice_py_ext.pyi"],
     deps = [
         ":data_slice_cc_lib",
+        "@com_google_arolla//py/arolla/py_utils",
         "@rules_python//python/cc:current_py_cc_headers",  # buildcleaner: keep
     ],
 )
@@ -349,6 +350,7 @@ koladata_py_extension(
     pytype_srcs = ["data_item_py_ext.pyi"],
     deps = [
         ":data_item_cc_lib",
+        "@com_google_arolla//py/arolla/py_utils",
         "@rules_python//python/cc:current_py_cc_headers",  # buildcleaner: keep
     ],
 )
@@ -615,6 +617,7 @@ koladata_py_extension(
     pytype_srcs = ["data_bag_py_ext.pyi"],
     deps = [
         ":data_bag_cc_lib",
+        "@com_google_arolla//py/arolla/py_utils",
         "@rules_python//python/cc:current_py_cc_headers",  # buildcleaner: keep
     ],
 )

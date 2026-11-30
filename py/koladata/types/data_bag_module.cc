@@ -14,10 +14,13 @@
 //
 #include <Python.h>
 
+#include "py/arolla/py_utils/py_utils.h"
 #include "py/koladata/types/data_bag.h"
 
 namespace koladata::python {
 namespace {
+
+using ::arolla::python::PyObjectPtr;
 
 constexpr const char* kThisModuleName = "koladata.types.data_bag";
 
@@ -48,16 +51,14 @@ struct PyModuleDef data_bag = {
 // NOTE: This PyInit function must be named this way
 // (PyInit_{py_extension.name}). Otherwise it does not get initialized.
 PyMODINIT_FUNC PyInit_data_bag_py_ext(void) {
-  PyObject* m = PyModule_Create(&data_bag);
-  auto data_bag_type = PyDataBag_Type();
-  if (PyModule_AddObject(m, "DataBag", (PyObject*)data_bag_type) < 0) {
-    // NOTE: When the PyDataBag_Type() is called for the first type, we
-    // increment the refcount.
-    Py_DECREF(data_bag_type);
-    Py_DECREF(m);
+  auto m = PyObjectPtr::Own(PyModule_Create(&data_bag));
+  if (m == nullptr) {
     return nullptr;
   }
-  return m;
+  if (!InitPyDataBagType() || PyModule_AddType(m.get(), PyDataBag_Type()) < 0) {
+    return nullptr;
+  }
+  return m.release();
 }
 
 }  // namespace

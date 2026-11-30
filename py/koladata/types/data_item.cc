@@ -163,16 +163,16 @@ Args:
     {nullptr}, /* sentinel */
 };
 
-// Creates and initializes PyTypeObject for Python DataItem class.
-PyTypeObject* InitPyDataItemType() {
+// Creates and initializes PyTypeObject for Python DataItem class. Returns a new
+// reference, or nullptr and sets a Python exception on failure.
+PyTypeObject* absl_nullable CreatePyDataItemType() {
   arolla::python::DCheckPyGIL();
-  PyTypeObject* py_data_slice_type = PyDataSlice_Type();
-  if (py_data_slice_type == nullptr) {
+  if (!InitPyDataSliceType()) {
     return nullptr;
   }
   PyType_Slot slots[] = {
       // By being a subclass of DataSlice, it is also a subclass of QValue.
-      {Py_tp_base, py_data_slice_type},
+      {Py_tp_base, PyDataSlice_Type()},
       {Py_tp_methods, kPyDataItem_methods},
       {Py_nb_bool, (void*)PyDataItem_bool},
       {Py_nb_index, (void*)PyDataItem_index},
@@ -188,21 +188,35 @@ PyTypeObject* InitPyDataItemType() {
       .slots = slots,
   };
 
-  PyObject* qvalue_subtype = PyType_FromSpec(&spec);
-  PyObject_SetAttrString(qvalue_subtype, "_COLAB_HAS_SAFE_REPR", Py_True);
-  if (!arolla::python::RegisterPyQValueSpecializationByKey(
-          kDataItemQValueSpecializationKey, qvalue_subtype)) {
+  auto qvalue_subtype =
+      arolla::python::PyObjectPtr::Own(PyType_FromSpec(&spec));
+  if (qvalue_subtype == nullptr ||
+      PyObject_SetAttrString(qvalue_subtype.get(), "_COLAB_HAS_SAFE_REPR",
+                             Py_True) < 0 ||
+      !arolla::python::RegisterPyQValueSpecializationByKey(
+          kDataItemQValueSpecializationKey, qvalue_subtype.get())) {
     return nullptr;
   }
-  return reinterpret_cast<PyTypeObject*>(qvalue_subtype);
+  return reinterpret_cast<PyTypeObject*>(qvalue_subtype.release());
 }
+
+PyTypeObject* absl_nullable g_py_data_item_type = nullptr;  // Never freed.
 
 }  // namespace
 
-PyTypeObject* PyDataItem_Type() {
+bool InitPyDataItemType() {
   arolla::python::DCheckPyGIL();
-  static PyTypeObject* type = InitPyDataItemType();
-  return type;
+  if (g_py_data_item_type == nullptr) {
+    g_py_data_item_type = CreatePyDataItemType();
+  }
+  return g_py_data_item_type != nullptr;
+}
+
+PyTypeObject* absl_nonnull PyDataItem_Type() {
+  arolla::python::DCheckPyGIL();
+  CHECK(g_py_data_item_type != nullptr)
+      << "InitPyDataItemType() has not been called";
+  return g_py_data_item_type;
 }
 
 }  // namespace koladata::python

@@ -14,34 +14,36 @@
 //
 #include <Python.h>
 
+#include "py/arolla/py_utils/py_utils.h"
 #include "py/koladata/types/data_item.h"
 
-namespace  koladata::python {
+namespace koladata::python {
 namespace {
+
+using ::arolla::python::PyObjectPtr;
 
 constexpr const char* kThisModuleName = "koladata.types.data_item";
 
 struct PyModuleDef data_item = {
-  PyModuleDef_HEAD_INIT,
-  kThisModuleName,
-  /*module docstring*/"A DataItem definition.",
-  -1,
-  /*methods=*/nullptr,
+    PyModuleDef_HEAD_INIT,
+    kThisModuleName,
+    /*module docstring*/ "A DataItem definition.",
+    -1,
+    /*methods=*/nullptr,
 };
 
 // NOTE: This PyInit function must be named this way
 // (PyInit_{py_extension.name}). Otherwise it does not get initialized.
 PyMODINIT_FUNC PyInit_data_item_py_ext(void) {
-  PyObject* m = PyModule_Create(&data_item);
-  PyTypeObject* data_item_type = PyDataItem_Type();
-  if (PyModule_AddType(m, data_item_type) < 0) {
-    // NOTE: When the PyDataItem_Type() is called for the first type, we
-    // increment the refcount.
-    Py_DECREF(data_item_type);
-    Py_DECREF(m);
+  auto m = PyObjectPtr::Own(PyModule_Create(&data_item));
+  if (m == nullptr) {
     return nullptr;
   }
-  return m;
+  if (!InitPyDataItemType() ||
+      PyModule_AddType(m.get(), PyDataItem_Type()) < 0) {
+    return nullptr;
+  }
+  return m.release();
 }
 
 }  // namespace

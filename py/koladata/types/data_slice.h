@@ -21,8 +21,15 @@
 
 namespace koladata::python {
 
-// Returns a PyType of Python DataSlice.
-PyTypeObject* absl_nullable PyDataSlice_Type();
+// Initialises the Python DataSlice type (no-op if already initialised). Returns
+// false and sets a Python exception on failure.
+[[nodiscard]] bool InitPyDataSliceType();
+
+// Returns a borrowed reference to the Python DataSlice type.
+//
+// Precondition: InitPyDataSliceType() has succeeded, e.g. because
+// the data_slice_py_ext module has been imported.
+PyTypeObject* absl_nonnull PyDataSlice_Type();
 
 // Returns true iff `attr_name` can be accessed through:
 //   getattr(slice, attr_name)
