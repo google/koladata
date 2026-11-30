@@ -59,13 +59,8 @@ PyObject* absl_nullable PyLiteral(PyObject* /*module*/, PyObject* value) {
 PyObject* absl_nullable PyModule_AddSchemaConstants(PyObject* m, PyObject*) {
   arolla::python::DCheckPyGIL();
   for (const auto& schema_const : SupportedSchemas()) {
-    auto py_schema_const = arolla::python::PyObjectPtr::Own(
-        WrapPyDataSlice(DataSlice(schema_const)));
-    if (py_schema_const == nullptr) {
-      return nullptr;
-    }
-    if (PyModule_AddObjectRef(m, schema_const.item().DebugString().c_str(),
-                              py_schema_const.get()) < 0) {
+    if (PyModule_Add(m, schema_const.item().DebugString().c_str(),
+                     WrapPyDataSlice(DataSlice(schema_const))) < 0) {
       return nullptr;
     }
   }
@@ -75,32 +70,12 @@ PyObject* absl_nullable PyModule_AddSchemaConstants(PyObject* m, PyObject*) {
 PyObject* absl_nullable PyModule_AddFilterSchemaConstants(PyObject* m,
                                                           PyObject*) {
   arolla::python::DCheckPyGIL();
-  // Add ANY_PRIMITIVE.
-  auto py_any_primitive = arolla::python::PyObjectPtr::Own(
-      WrapPyDataSlice(DataSlice(AnyPrimitiveFilter())));
-  if (py_any_primitive == nullptr) {
-    return nullptr;
-  }
-  if (PyModule_AddObjectRef(m, "ANY_PRIMITIVE_FILTER", py_any_primitive.get()) <
-      0) {
-    return nullptr;
-  }
-  // Add ANY_SCHEMA.
-  auto py_any_schema = arolla::python::PyObjectPtr::Own(
-      WrapPyDataSlice(DataSlice(AnySchemaFilter())));
-  if (py_any_schema == nullptr) {
-    return nullptr;
-  }
-  if (PyModule_AddObjectRef(m, "ANY_SCHEMA_FILTER", py_any_schema.get()) < 0) {
-    return nullptr;
-  }
-  // Add STUB.
-  auto py_stub = arolla::python::PyObjectPtr::Own(
-      WrapPyDataSlice(DataSlice(StubFilter())));
-  if (py_stub == nullptr) {
-    return nullptr;
-  }
-  if (PyModule_AddObjectRef(m, "STUB_FILTER", py_stub.get()) < 0) {
+  if (PyModule_Add(m, "ANY_PRIMITIVE_FILTER",
+                   WrapPyDataSlice(DataSlice(AnyPrimitiveFilter()))) < 0 ||
+      PyModule_Add(m, "ANY_SCHEMA_FILTER",
+                   WrapPyDataSlice(DataSlice(AnySchemaFilter()))) < 0 ||
+      PyModule_Add(m, "STUB_FILTER",
+                   WrapPyDataSlice(DataSlice(StubFilter()))) < 0) {
     return nullptr;
   }
   Py_RETURN_NONE;

@@ -75,9 +75,10 @@ PyObject* PyExecutor_schedule(PyObject* self, PyObject* py_arg) {
         auto py_result =
             PyObjectPtr::Own(PyObject_CallNoArgs(py_holder.py_obj().get()));
         if (py_result == nullptr) {
-          static PyObject* py_context = PyUnicode_InternFromString(
-              "koladata.functor.parallel.Executor._run");
-          PyErr_WriteUnraisable(py_context);
+          PyErr_FormatUnraisable(
+              "Exception ignored in koladata.functor.parallel.Executor task "
+              "%R",
+              py_holder.py_obj().get());
         }
       });
   Py_RETURN_NONE;

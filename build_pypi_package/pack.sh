@@ -19,7 +19,7 @@
 
 set -euxo pipefail
 
-# Generate python tag: cp311 | cp312 | ...
+# Generate python tag: cp313 | ...
 PYTHON_TAG=`echo $PYTHON_VERSION | sed 's/\([^.]\+\)[.]\([^.]\+\).*/cp\1\2/'`
 
 # Generate setup_*.py files

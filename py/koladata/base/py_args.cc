@@ -230,7 +230,7 @@ bool FastcallArgParser::Parse(PyObject* const* py_args, Py_ssize_t nargs,
     if (kw_only_arg_names_.contains(arg_name)) {
       auto [it, inserted] =
           args.kw_only_args.emplace(arg_name, py_args[nargs + i]);
-      // NOTE: In Python 3.11 does not support duplicate kwargs.
+      // NOTE: Python does not allow duplicate keyword arguments in a call.
       DCHECK(inserted);
       continue;
     }

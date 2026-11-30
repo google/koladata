@@ -589,9 +589,11 @@ PyObject* PyStreamReader_subscribe_once(PyObject* self, PyObject* py_callback) {
               std::move(cancellation_context));
           auto py_result = PyObjectPtr::Own(PyObject_CallNoArgs(py_obj.get()));
           if (py_result == nullptr) {
-            static PyObject* py_context =
-                PyUnicode_InternFromString("StreamReader._run_callback");
-            PyErr_WriteUnraisable(py_context);
+            PyErr_FormatUnraisable(
+                "Exception ignored in "
+                "koladata.functor.parallel.StreamReader subscriber callback "
+                "%R",
+                py_obj.get());
           }
         });
   };

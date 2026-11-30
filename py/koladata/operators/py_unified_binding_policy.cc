@@ -537,19 +537,13 @@ std::optional<QValueOrExpr> AsQValueOrExprVarKwargs(
 PyObjectPtr GetPyBoxingModule() {
   static PyObject* module_name =
       PyUnicode_InternFromString("koladata.types.py_boxing");
-  auto py_module_dict = PyObjectPtr::NewRef(PyImport_GetModuleDict());
-  if (py_module_dict == nullptr) {
-    return nullptr;
+  PyObject* py_module = nullptr;
+  if (PyDict_GetItemRef(PyImport_GetModuleDict(), module_name, &py_module) ==
+      0) {
+    PyErr_SetString(PyExc_ImportError,
+                    "`koladata.types.py_boxing` is not imported yet");
   }
-  auto py_module = PyObjectPtr::NewRef(
-      PyDict_GetItemWithError(py_module_dict.get(), module_name));
-  if (py_module == nullptr) {
-    if (!PyErr_Occurred()) {
-      PyErr_SetString(PyExc_ImportError,
-                      "`koladata.types.py_boxing` is not imported yet");
-    }
-  }
-  return py_module;
+  return PyObjectPtr::Own(py_module);
 }
 
 // A lower-level boxing-arguments function that works with pre-bound python
