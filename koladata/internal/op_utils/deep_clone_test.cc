@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
+#include <optional>
 #include <utility>
 
 #include "gmock/gmock.h"
@@ -1601,6 +1602,344 @@ TEST_P(DeepCloneTest, ListAndDictSchemaSlice_EntityItems) {
   EXPECT_NE(result_entity_schema_b, entity_schema_b);
   EXPECT_EQ(result_slice[1],
             CreateDictSchemaId(key_schema, result_entity_schema_b));
+}
+
+TEST_P(DeepCloneTest, UnprunedAllocationIdsWithMaskedImplicitSchema) {
+  auto db = DataBagImpl::CreateEmptyDatabag();
+  auto objs_a = DataSliceImpl::AllocateEmptyObjects(4);
+  auto objs_b = DataSliceImpl::AllocateEmptyObjects(4);
+  ASSERT_OK_AND_ASSIGN(
+      auto schemas_a,
+      CreateUuidWithMainObject<ObjectId::kUuidImplicitSchemaFlag>(
+          objs_a, schema::kImplicitSchemaSeed));
+  ASSERT_OK_AND_ASSIGN(
+      auto schemas_b,
+      CreateUuidWithMainObject<ObjectId::kUuidImplicitSchemaFlag>(
+          objs_b, schema::kImplicitSchemaSeed));
+  ASSERT_OK(db->SetAttr(objs_a, schema::kSchemaAttr, schemas_a));
+  ASSERT_OK(db->SetAttr(objs_b, schema::kSchemaAttr, schemas_b));
+  ASSERT_OK(db->SetSchemaAttr(schemas_a, "b", DataItem(schema::kObject)));
+  ASSERT_OK(db->SetSchemaAttr(schemas_b, "x", DataItem(schema::kInt32)));
+  ASSERT_OK(db->SetAttr(objs_a[0], "b", objs_b[0]));
+  ASSERT_OK(db->SetAttr(objs_b[0], "x", DataItem(7)));
+
+  // SubSlice preserves allocation_ids() from the parent slice, so `sub` carries
+  // `schemas_b`'s stale implicit-schema AllocationId even though only
+  // `objs_a[0]` is present.
+  auto combined = DataSliceImpl::Create(CreateDenseArray<ObjectId>(
+      {objs_a[0].value<ObjectId>(), schemas_b[0].value<ObjectId>()}));
+  auto sub = combined.SubSlice(0, 1);
+  ASSERT_EQ(sub.allocation_ids().size(), 2);
+
+  auto result_db = DataBagImpl::CreateEmptyDatabag();
+  ASSERT_OK_AND_ASSIGN(
+      auto result_slice,
+      DeepCloneOp(result_db.get())(sub, DataItem(schema::kObject),
+                                   *GetMainDb(db), {GetFallbackDb(db).get()}));
+  ASSERT_EQ(result_slice.size(), 1);
+  EXPECT_NE(result_slice[0], objs_a[0]);
+  ASSERT_OK_AND_ASSIGN(auto cloned_b, result_db->GetAttr(result_slice[0], "b"));
+  EXPECT_NE(cloned_b, objs_b[0]);
+  ASSERT_OK_AND_ASSIGN(auto cloned_x, result_db->GetAttr(cloned_b, "x"));
+  EXPECT_EQ(cloned_x, DataItem(7));
+  ASSERT_OK_AND_ASSIGN(auto cloned_b_schema,
+                       result_db->GetAttr(cloned_b, schema::kSchemaAttr));
+  ASSERT_OK_AND_ASSIGN(
+      auto expected_b_schema,
+      CreateUuidWithMainObject<ObjectId::kUuidImplicitSchemaFlag>(
+          cloned_b, schema::kImplicitSchemaSeed));
+  EXPECT_EQ(cloned_b_schema, expected_b_schema);
+}
+
+TEST_P(DeepCloneTest, UnprunedAllocationIdsInSchemaMetadata) {
+  auto db = DataBagImpl::CreateEmptyDatabag();
+  auto objs = DataSliceImpl::AllocateEmptyObjects(4);
+  auto other_objs = DataSliceImpl::AllocateEmptyObjects(4);
+  ASSERT_OK_AND_ASSIGN(
+      auto impl_schemas,
+      CreateUuidWithMainObject<ObjectId::kUuidImplicitSchemaFlag>(
+          objs, schema::kImplicitSchemaSeed));
+  ASSERT_OK_AND_ASSIGN(
+      auto meta, CreateUuidWithMainObject(impl_schemas, schema::kMetadataSeed));
+  ASSERT_OK_AND_ASSIGN(
+      auto meta_schemas,
+      CreateUuidWithMainObject<ObjectId::kUuidImplicitSchemaFlag>(
+          meta, schema::kImplicitSchemaSeed));
+  auto child = DataItem(AllocateSingleObject());
+  auto child_schema = AllocateSchema();
+  auto other_schema = AllocateSchema();
+
+  ASSERT_OK(db->SetAttr(objs, schema::kSchemaAttr, impl_schemas));
+  ASSERT_OK(db->SetAttr(meta, schema::kSchemaAttr, meta_schemas));
+  ASSERT_OK(db->SetSchemaAttr(meta_schemas, "tag", DataItem(schema::kString)));
+  ASSERT_OK(db->SetAttr(meta[0], "tag", DataItem(arolla::Text("m0"))));
+  // Populate the DenseSource for `kSchemaMetadataAttr` on `impl_schemas` with
+  // both `meta` and `other_objs` so fetching metadata for `impl_schemas[0]`
+  // carries `other_objs`'s stale AllocationId.
+  ASSERT_OK(db->SetSchemaAttr(
+      impl_schemas, schema::kSchemaMetadataAttr,
+      DataSliceImpl::Create(CreateDenseArray<ObjectId>(
+          {meta[0].value<ObjectId>(), other_objs[1].value<ObjectId>(),
+           other_objs[2].value<ObjectId>(),
+           other_objs[3].value<ObjectId>()}))));
+  ASSERT_OK_AND_ASSIGN(
+      auto fetched_meta,
+      db->GetSchemaAttrAllowMissing(impl_schemas.SubSlice(0, 1),
+                                    schema::kSchemaMetadataAttr));
+  ASSERT_EQ(fetched_meta.allocation_ids().size(), 2);
+  ASSERT_OK(db->SetSchemaAttr(impl_schemas, "child", child_schema));
+  ASSERT_OK(db->SetAttr(objs[0], "child", child));
+  ASSERT_OK(db->SetSchemaAttr(child_schema, "other", other_schema));
+  ASSERT_OK(db->SetAttr(child, "other", other_objs[1]));
+  ASSERT_OK(db->SetSchemaAttr(other_schema, "x", DataItem(schema::kInt32)));
+  ASSERT_OK(db->SetAttr(other_objs[1], "x", DataItem(42)));
+
+  auto result_db = DataBagImpl::CreateEmptyDatabag();
+  ASSERT_OK_AND_ASSIGN(
+      auto result_slice,
+      DeepCloneOp(result_db.get())(objs.SubSlice(0, 1),
+                                   DataItem(schema::kObject), *GetMainDb(db),
+                                   {GetFallbackDb(db).get()}));
+  ASSERT_EQ(result_slice.size(), 1);
+  ASSERT_OK_AND_ASSIGN(auto cloned_child,
+                       result_db->GetAttr(result_slice[0], "child"));
+  ASSERT_OK_AND_ASSIGN(auto cloned_other,
+                       result_db->GetAttr(cloned_child, "other"));
+  EXPECT_NE(cloned_other, other_objs[1]);
+  EXPECT_NE(AllocationId(cloned_other.value<ObjectId>()), AllocationId());
+  EXPECT_EQ(AllocationId(cloned_other.value<ObjectId>()).Capacity(),
+            AllocationId(other_objs[1].value<ObjectId>()).Capacity());
+  EXPECT_EQ(cloned_other.value<ObjectId>().Offset(),
+            other_objs[1].value<ObjectId>().Offset());
+  ASSERT_OK_AND_ASSIGN(auto cloned_x, result_db->GetAttr(cloned_other, "x"));
+  EXPECT_EQ(cloned_x, DataItem(42));
+  ASSERT_OK_AND_ASSIGN(
+      auto cloned_schema,
+      result_db->GetAttr(result_slice[0], schema::kSchemaAttr));
+  ASSERT_OK_AND_ASSIGN(
+      auto cloned_meta,
+      result_db->GetSchemaAttr(cloned_schema, schema::kSchemaMetadataAttr));
+  ASSERT_OK_AND_ASSIGN(auto cloned_tag, result_db->GetAttr(cloned_meta, "tag"));
+  EXPECT_EQ(cloned_tag, DataItem(arolla::Text("m0")));
+}
+
+TEST_P(DeepCloneTest, HeterogeneousObjectAttributeSchemas) {
+  auto db = DataBagImpl::CreateEmptyDatabag();
+  auto objs = DataSliceImpl::AllocateEmptyObjects(4);
+  ASSERT_OK_AND_ASSIGN(
+      auto impl_schemas,
+      CreateUuidWithMainObject<ObjectId::kUuidImplicitSchemaFlag>(
+          objs, schema::kImplicitSchemaSeed));
+  auto schema_a = AllocateSchema();
+  auto schema_b = AllocateSchema();
+  auto children_a = DataSliceImpl::AllocateEmptyObjects(4);
+  auto children_b = DataSliceImpl::AllocateEmptyObjects(4);
+
+  ASSERT_OK(db->SetAttr(objs, schema::kSchemaAttr, impl_schemas));
+  ASSERT_OK(db->SetSchemaAttr(
+      impl_schemas, "child",
+      DataSliceImpl::Create(CreateDenseArray<ObjectId>(
+          {schema_a.value<ObjectId>(), schema_b.value<ObjectId>(),
+           schema_a.value<ObjectId>(), schema_b.value<ObjectId>()}))));
+  ASSERT_OK(db->SetAttr(
+      objs, "child",
+      DataSliceImpl::Create(CreateDenseArray<ObjectId>(
+          {children_a[0].value<ObjectId>(), children_b[1].value<ObjectId>(),
+           children_a[2].value<ObjectId>(),
+           children_b[3].value<ObjectId>()}))));
+  ASSERT_OK(db->SetSchemaAttr(schema_a, "x", DataItem(schema::kInt32)));
+  ASSERT_OK(db->SetSchemaAttr(schema_b, "x", DataItem(schema::kInt32)));
+  ASSERT_OK(db->SetAttr(children_a[0], "x", DataItem(10)));
+  ASSERT_OK(db->SetAttr(children_b[1], "x", DataItem(200)));
+  ASSERT_OK(db->SetAttr(children_a[2], "x", DataItem(30)));
+  ASSERT_OK(db->SetAttr(children_b[3], "x", DataItem(400)));
+
+  auto result_db = DataBagImpl::CreateEmptyDatabag();
+  ASSERT_OK_AND_ASSIGN(
+      auto result_slice,
+      DeepCloneOp(result_db.get())(objs, DataItem(schema::kObject),
+                                   *GetMainDb(db), {GetFallbackDb(db).get()}));
+  ASSERT_EQ(result_slice.size(), 4);
+  ASSERT_OK_AND_ASSIGN(auto cloned_children,
+                       result_db->GetAttr(result_slice, "child"));
+  EXPECT_NE(cloned_children[0], children_a[0]);
+  EXPECT_NE(cloned_children[1], children_b[1]);
+  EXPECT_NE(cloned_children[2], children_a[2]);
+  EXPECT_NE(cloned_children[3], children_b[3]);
+  ASSERT_OK_AND_ASSIGN(auto cloned_xs,
+                       result_db->GetAttr(cloned_children, "x"));
+  EXPECT_THAT(cloned_xs, ::testing::ElementsAre(DataItem(10), DataItem(200),
+                                                DataItem(30), DataItem(400)));
+}
+
+TEST_P(DeepCloneTest, MixedItemIdAndEntityObjectAttributeSchemas) {
+  auto db = DataBagImpl::CreateEmptyDatabag();
+  auto objs = DataSliceImpl::AllocateEmptyObjects(4);
+  ASSERT_OK_AND_ASSIGN(
+      auto impl_schemas,
+      CreateUuidWithMainObject<ObjectId::kUuidImplicitSchemaFlag>(
+          objs, schema::kImplicitSchemaSeed));
+  auto entity_schema = AllocateSchema();
+  auto entity_child = DataItem(AllocateSingleObject());
+  auto obj_child = DataItem(AllocateSingleObject());
+  ASSERT_OK_AND_ASSIGN(
+      auto obj_child_schema,
+      CreateUuidWithMainObject<ObjectId::kUuidImplicitSchemaFlag>(
+          obj_child, schema::kImplicitSchemaSeed));
+  auto itemids = DataSliceImpl::AllocateEmptyObjects(4);
+
+  ASSERT_OK(db->SetAttr(objs, schema::kSchemaAttr, impl_schemas));
+  ASSERT_OK(db->SetSchemaAttr(
+      impl_schemas, "child",
+      DataSliceImpl::Create(CreateDenseArray<DataItem>(
+          {entity_schema, DataItem(schema::kItemId), DataItem(schema::kObject),
+           DataItem(schema::kItemId)}))));
+  ASSERT_OK(db->SetAttr(
+      objs, "child",
+      DataSliceImpl::Create(CreateDenseArray<ObjectId>(
+          {entity_child.value<ObjectId>(), itemids[1].value<ObjectId>(),
+           obj_child.value<ObjectId>(), itemids[3].value<ObjectId>()}))));
+  ASSERT_OK(db->SetSchemaAttr(entity_schema, "x", DataItem(schema::kInt32)));
+  ASSERT_OK(db->SetAttr(entity_child, "x", DataItem(10)));
+  ASSERT_OK(db->SetAttr(obj_child, schema::kSchemaAttr, obj_child_schema));
+  ASSERT_OK(db->SetSchemaAttr(obj_child_schema, "x", DataItem(schema::kInt32)));
+  ASSERT_OK(db->SetAttr(obj_child, "x", DataItem(30)));
+
+  auto result_db = DataBagImpl::CreateEmptyDatabag();
+  ASSERT_OK_AND_ASSIGN(
+      auto result_slice,
+      DeepCloneOp(result_db.get())(objs, DataItem(schema::kObject),
+                                   *GetMainDb(db), {GetFallbackDb(db).get()}));
+  ASSERT_EQ(result_slice.size(), 4);
+  ASSERT_OK_AND_ASSIGN(auto cloned_children,
+                       result_db->GetAttr(result_slice, "child"));
+  EXPECT_NE(cloned_children[0], entity_child);
+  EXPECT_EQ(cloned_children[1], itemids[1]);
+  EXPECT_NE(cloned_children[2], obj_child);
+  EXPECT_EQ(cloned_children[3], itemids[3]);
+  ASSERT_OK_AND_ASSIGN(auto x0, result_db->GetAttr(cloned_children[0], "x"));
+  ASSERT_OK_AND_ASSIGN(auto x2, result_db->GetAttr(cloned_children[2], "x"));
+  EXPECT_EQ(x0, DataItem(10));
+  EXPECT_EQ(x2, DataItem(30));
+}
+
+TEST_P(DeepCloneTest, AllMissingObjectSubSlice) {
+  auto db = DataBagImpl::CreateEmptyDatabag();
+  auto objs = DataSliceImpl::AllocateEmptyObjects(4);
+  auto sparse = DataSliceImpl::Create(
+      CreateDenseArray<ObjectId>({objs[0].value<ObjectId>(), std::nullopt}));
+  auto all_missing = sparse.SubSlice(1, 1);
+  ASSERT_EQ(all_missing.present_count(), 0);
+  ASSERT_FALSE(all_missing.allocation_ids().empty());
+
+  auto schema = AllocateSchema();
+  auto result_db = DataBagImpl::CreateEmptyDatabag();
+  ASSERT_OK_AND_ASSIGN(
+      auto result_slice,
+      DeepCloneOp(result_db.get())(all_missing, schema, *GetMainDb(db),
+                                   {GetFallbackDb(db).get()}));
+  EXPECT_EQ(result_slice.size(), 1);
+  EXPECT_TRUE(result_slice.is_empty_and_unknown());
+  EXPECT_TRUE(result_slice.allocation_ids().empty());
+}
+
+TEST_P(DeepCloneTest, PartialAttrPresenceInBigImplicitSchemaAllocation) {
+  auto db = DataBagImpl::CreateEmptyDatabag();
+  auto objs = DataSliceImpl::AllocateEmptyObjects(4);
+  ASSERT_OK_AND_ASSIGN(
+      auto impl_schemas,
+      CreateUuidWithMainObject<ObjectId::kUuidImplicitSchemaFlag>(
+          objs, schema::kImplicitSchemaSeed));
+  ASSERT_OK(db->SetAttr(objs, schema::kSchemaAttr, impl_schemas));
+  ASSERT_OK(db->SetSchemaAttr(
+      impl_schemas, "a",
+      DataSliceImpl::Create(CreateDenseArray<schema::DType>(
+          {schema::kInt32, std::nullopt, schema::kInt32, std::nullopt}))));
+  ASSERT_OK(db->SetSchemaAttr(
+      impl_schemas, "b",
+      DataSliceImpl::Create(CreateDenseArray<schema::DType>(
+          {std::nullopt, schema::kInt32, std::nullopt, schema::kInt32}))));
+  ASSERT_OK(db->SetAttr(objs[0], "a", DataItem(10)));
+  // Unreferenced attr on objs[1] (absent from impl_schemas[1]) should not be
+  // cloned.
+  ASSERT_OK(db->SetAttr(objs[1], "a", DataItem(999)));
+  ASSERT_OK(db->SetAttr(objs[1], "b", DataItem(20)));
+  ASSERT_OK(db->SetAttr(objs[3], "b", DataItem(40)));
+
+  auto result_db = DataBagImpl::CreateEmptyDatabag();
+  ASSERT_OK_AND_ASSIGN(
+      auto result_slice,
+      DeepCloneOp(result_db.get())(objs, DataItem(schema::kObject),
+                                   *GetMainDb(db), {GetFallbackDb(db).get()}));
+  ASSERT_EQ(result_slice.size(), 4);
+  ASSERT_OK_AND_ASSIGN(auto cloned_schemas,
+                       result_db->GetAttr(result_slice, schema::kSchemaAttr));
+  ASSERT_OK_AND_ASSIGN(
+      auto cloned_schema_a,
+      result_db->GetSchemaAttrAllowMissing(cloned_schemas, "a"));
+  EXPECT_THAT(cloned_schema_a,
+              ::testing::ElementsAre(DataItem(schema::kInt32), DataItem(),
+                                     DataItem(schema::kInt32), DataItem()));
+  ASSERT_OK_AND_ASSIGN(
+      auto cloned_schema_b,
+      result_db->GetSchemaAttrAllowMissing(cloned_schemas, "b"));
+  EXPECT_THAT(cloned_schema_b,
+              ::testing::ElementsAre(DataItem(), DataItem(schema::kInt32),
+                                     DataItem(), DataItem(schema::kInt32)));
+  ASSERT_OK_AND_ASSIGN(auto cloned_a, result_db->GetAttr(result_slice, "a"));
+  EXPECT_THAT(cloned_a, ::testing::ElementsAre(DataItem(10), DataItem(),
+                                               DataItem(), DataItem()));
+  ASSERT_OK_AND_ASSIGN(auto cloned_b, result_db->GetAttr(result_slice, "b"));
+  EXPECT_THAT(cloned_b, ::testing::ElementsAre(DataItem(), DataItem(20),
+                                               DataItem(), DataItem(40)));
+}
+
+TEST_P(DeepCloneTest, EmptyDictsSlice) {
+  auto db = DataBagImpl::CreateEmptyDatabag();
+  auto dicts = AllocateEmptyDicts(3);
+  auto dict_schema = AllocateSchema();
+  TriplesT schema_triples = {
+      {dict_schema,
+       {{schema::kDictKeysSchemaAttr, DataItem(schema::kInt64)},
+        {schema::kDictValuesSchemaAttr, DataItem(schema::kFloat32)}}}};
+  SetSchemaTriples(*db, schema_triples);
+
+  // Entity-schema empty dicts.
+  {
+    auto result_db = DataBagImpl::CreateEmptyDatabag();
+    ASSERT_OK_AND_ASSIGN(
+        auto result_slice,
+        DeepCloneOp(result_db.get())(dicts, dict_schema, *GetMainDb(db),
+                                     {GetFallbackDb(db).get()}));
+    ASSERT_EQ(result_slice.size(), 3);
+    for (int i = 0; i < 3; ++i) {
+      EXPECT_NE(result_slice[i], dicts[i]);
+      EXPECT_TRUE(result_slice[i].is_dict());
+    }
+    ASSERT_OK_AND_ASSIGN(auto keys_and_edge,
+                         result_db->GetDictKeys(result_slice));
+    EXPECT_EQ(keys_and_edge.first.size(), 0);
+  }
+
+  // Object-schema empty dicts.
+  ASSERT_OK(db->SetAttr(dicts, schema::kSchemaAttr,
+                        DataSliceImpl::Create(dicts.size(), dict_schema)));
+  {
+    auto result_db = DataBagImpl::CreateEmptyDatabag();
+    ASSERT_OK_AND_ASSIGN(
+        auto result_slice,
+        DeepCloneOp(result_db.get())(dicts, DataItem(schema::kObject),
+                                     *GetMainDb(db),
+                                     {GetFallbackDb(db).get()}));
+    ASSERT_EQ(result_slice.size(), 3);
+    ASSERT_OK_AND_ASSIGN(auto cloned_schemas,
+                         result_db->GetAttr(result_slice, schema::kSchemaAttr));
+    EXPECT_THAT(cloned_schemas, ::testing::ElementsAre(dict_schema, dict_schema,
+                                                       dict_schema));
+    ASSERT_OK_AND_ASSIGN(auto keys_and_edge,
+                         result_db->GetDictKeys(result_slice));
+    EXPECT_EQ(keys_and_edge.first.size(), 0);
+  }
 }
 
 }  // namespace
