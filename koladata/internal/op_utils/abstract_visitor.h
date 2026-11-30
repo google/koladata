@@ -23,6 +23,7 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "arolla/dense_array/edge.h"
 #include "koladata/internal/data_item.h"
 #include "koladata/internal/data_slice.h"
 #include "koladata/internal/op_utils/traverse_helper.h"
@@ -186,6 +187,63 @@ class AbstractVisitor {
       const DataItem& item, const DataItem& schema, bool is_object_schema,
       absl::Span<const absl::string_view> attr_names,
       absl::Span<const DataItem> attr_schema) = 0;
+
+  // Vectorized visit methods called by VectorizedTraverser. By default, each
+  // delegates to the corresponding scalar Visit* method above; the scalar
+  // methods are not called directly by VectorizedTraverser, so visitors that
+  // override a vectorized method only need a stub for its pure-virtual scalar
+  // counterpart.
+
+  // Visits a slice of dense list ObjectIds `lists` sharing `schema`. `items`
+  // holds converted list items concatenated across `lists`, grouped by
+  // `SPLIT_POINTS` `edge` (mapping `items` to `lists`).
+  virtual absl::Status VisitLists(const DataSliceImpl& lists,
+                                  const DataItem& schema, bool is_object_schema,
+                                  const DataSliceImpl& items,
+                                  const arolla::DenseArrayEdge& edge);
+
+  // Visits a slice of dense dict ObjectIds `dicts` sharing `schema`. `keys`
+  // and `values` hold converted dict keys and values concatenated across
+  // `dicts` in matching order, grouped by `SPLIT_POINTS` `edge` (mapping
+  // `keys`/`values` to `dicts`).
+  virtual absl::Status VisitDicts(const DataSliceImpl& dicts,
+                                  const DataItem& schema, bool is_object_schema,
+                                  const DataSliceImpl& keys,
+                                  const DataSliceImpl& values,
+                                  const arolla::DenseArrayEdge& edge);
+
+  // Visits a slice of dense ObjectId `entities` sharing entity `schema`.
+  // `attr_names` and `attr_values` are aligned; each `attr_values[k]` is
+  // aligned with `entities` and holds converted values from `GetValues`.
+  virtual absl::Status VisitEntities(
+      const DataSliceImpl& entities, const DataItem& schema,
+      bool is_object_schema, absl::Span<const absl::string_view> attr_names,
+      absl::Span<const DataSliceImpl> attr_values);
+
+  // Visits a slice of dense ObjectId `objects` with aligned `__schema__`s
+  // `schemas` (all from a single big allocation, all reached with
+  // `schema::kObject`). `attr_names`, `attr_values`, and `has_attr` are
+  // aligned; for each attribute `k`, `has_attr[k]` is present for objects
+  // whose schema has `attr_names[k]` (only presence is meaningful), and
+  // `attr_values[k]` holds converted values from `GetValues` (missing wherever
+  // `has_attr[k]` is missing).
+  virtual absl::Status VisitObjects(
+      const DataSliceImpl& objects, const DataSliceImpl& schemas,
+      absl::Span<const absl::string_view> attr_names,
+      absl::Span<const DataSliceImpl> attr_values,
+      absl::Span<const DataSliceImpl> has_attr);
+
+  // Visits a slice of dense ObjectId `schemas` from a single allocation.
+  // `attr_names`, `attr_values`, and `has_attr` are aligned; for each
+  // attribute `k`, `has_attr[k]` is present for schemas that have
+  // `attr_names[k]` (only presence is meaningful), and `attr_values[k]` holds
+  // converted values from `GetValues` (missing wherever `has_attr[k]` is
+  // missing).
+  virtual absl::Status VisitSchemas(
+      const DataSliceImpl& schemas,
+      absl::Span<const absl::string_view> attr_names,
+      absl::Span<const DataSliceImpl> attr_values,
+      absl::Span<const DataSliceImpl> has_attr);
 };
 
 // Returns the same token (the first present ObjectId of `ds`) for all

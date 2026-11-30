@@ -29,6 +29,7 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
+#include "arolla/dense_array/dense_array.h"
 #include "arolla/qtype/qtype_traits.h"
 #include "arolla/util/cancellation.h"
 #include "arolla/util/text.h"
@@ -43,14 +44,12 @@
 #include "koladata/internal/op_utils/in_degree_tracker.h"
 #include "koladata/internal/op_utils/presence_and.h"
 #include "koladata/internal/op_utils/schema_info.h"
-#include "koladata/internal/op_utils/slice_attribute_table.h"
 #include "koladata/internal/op_utils/vectorized_traverse_helper.h"
 #include "koladata/internal/op_utils/vectorized_traverser_utils.h"
 
 namespace koladata::internal {
 namespace {
 
-using ::koladata::internal::vectorized_traverser_internal::ChildItems;
 using ::koladata::internal::vectorized_traverser_internal::
     ContainsOnlyValidPrimitives;
 using ::koladata::internal::vectorized_traverser_internal::IsTraversableSchema;
@@ -60,6 +59,33 @@ using ::koladata::internal::vectorized_traverser_internal::
     ValidatePrimitiveTypes;
 using ::koladata::internal::vectorized_traverser_internal::
     VectorizedTraverseHelper;
+
+// Splits dense `objects` into two dense slices: those where `mask` is present
+// and those where `mask` is missing.
+std::pair<DataSliceImpl, DataSliceImpl> SplitByMask(
+    const DataSliceImpl& objects, const DataSliceImpl& mask) {
+  DCHECK_EQ(objects.size(), mask.size());
+  DCHECK_EQ(objects.present_count(), objects.size());
+  DCHECK_EQ(objects.dtype(), arolla::GetQType<ObjectId>());
+  int64_t present_count = mask.present_count();
+  arolla::DenseArrayBuilder<ObjectId> present_bldr(present_count);
+  arolla::DenseArrayBuilder<ObjectId> missing_bldr(objects.size() -
+                                                   present_count);
+  const ObjectIdArray& objs = objects.values<ObjectId>();
+  int64_t p_idx = 0;
+  int64_t m_idx = 0;
+  for (int64_t i = 0; i < objects.size(); ++i) {
+    if (mask.present(i)) {
+      present_bldr.Set(p_idx++, objs.values[i]);
+    } else {
+      missing_bldr.Set(m_idx++, objs.values[i]);
+    }
+  }
+  return {DataSliceImpl::CreateWithPrunedAllocIds(
+              objects.allocation_ids(), std::move(present_bldr).Build()),
+          DataSliceImpl::CreateWithPrunedAllocIds(
+              objects.allocation_ids(), std::move(missing_bldr).Build())};
+}
 
 }  // namespace
 
@@ -414,49 +440,57 @@ absl::Status VectorizedTraverser::Visit(const QueuedSlice& slice) {
     return VisitObjectsWithSchemasInBigAllocation(slice.slice,
                                                   slice.object_schemas);
   }
-  ASSIGN_OR_RETURN(ObjectSchemaFlags is_object_schema,
-                   GetObjectSchemaFlags(slice));
-  return VisitEntities(slice.slice, slice.schema_item, is_object_schema);
-}
-
-absl::StatusOr<VectorizedTraverser::ObjectSchemaFlags>
-VectorizedTraverser::GetObjectSchemaFlags(const QueuedSlice& slice) const {
   if (slice.is_object_schema) {
-    return ObjectSchemaFlags{.all = true};
+    return VisitEntities(slice.slice, slice.schema_item,
+                         /*is_object_schema=*/true);
   }
   ASSIGN_OR_RETURN(DataSliceImpl mask,
                    schema_tracker_.GetObjectSchemaMask(slice.slice));
-  return ObjectSchemaFlags{.mask = std::move(mask)};
+  if (mask.present_count() == 0) {
+    return VisitEntities(slice.slice, slice.schema_item,
+                         /*is_object_schema=*/false);
+  }
+  if (mask.present_count() == slice.slice.size()) {
+    return VisitEntities(slice.slice, slice.schema_item,
+                         /*is_object_schema=*/true);
+  }
+  // Rare case: some objects in this slice were also reached via `OBJECT`.
+  auto [with_obj_schema, without_obj_schema] = SplitByMask(slice.slice, mask);
+  RETURN_IF_ERROR(VisitEntities(with_obj_schema, slice.schema_item,
+                                /*is_object_schema=*/true));
+  return VisitEntities(without_obj_schema, slice.schema_item,
+                       /*is_object_schema=*/false);
 }
 
 absl::Status VectorizedTraverser::VisitSchemas(const DataSliceImpl& schemas) {
-  ASSIGN_OR_RETURN(std::vector<DataItem> attr_names,
+  ASSIGN_OR_RETURN(std::vector<DataItem> attr_name_items,
                    GetSchemasAttrNames(schemas, databag_, fallbacks_));
-  SliceAttributeTable::Builder builder(schemas.size(), attr_names.size());
-  for (const DataItem& attr_name_item : attr_names) {
+  std::vector<absl::string_view> attr_names;
+  std::vector<DataSliceImpl> attr_values;
+  std::vector<DataSliceImpl> has_attr;
+  attr_names.reserve(attr_name_items.size());
+  attr_values.reserve(attr_name_items.size());
+  has_attr.reserve(attr_name_items.size());
+  for (const DataItem& attr_name_item : attr_name_items) {
     absl::string_view attr_name = attr_name_item.value<arolla::Text>().view();
     ASSIGN_OR_RETURN(
-        DataSliceImpl attr_values,
+        DataSliceImpl raw_values,
         databag_.GetSchemaAttrAllowMissing(schemas, attr_name, fallbacks_));
-    if (attr_values.present_count() == 0) {
+    if (raw_values.present_count() == 0) {
       continue;
     }
     ASSIGN_OR_RETURN(DataSliceImpl converted_values,
-                     GetValues(attr_values, GetSchemaAttrSchema(attr_name)));
-    builder.Add(attr_name, std::move(converted_values), std::move(attr_values));
+                     GetValues(raw_values, GetSchemaAttrSchema(attr_name)));
+    attr_names.push_back(attr_name);
+    attr_values.push_back(std::move(converted_values));
+    has_attr.push_back(std::move(raw_values));
   }
-  SliceAttributeTable attrs = std::move(builder).Build();
-  for (int64_t i = 0; i < schemas.size(); ++i) {
-    RETURN_IF_ERROR(visitor_->VisitSchema(schemas[i], DataItem(schema::kSchema),
-                                          /*is_object_schema=*/false,
-                                          attrs.NamesOf(i), attrs.ValuesOf(i)));
-  }
-  return absl::OkStatus();
+  return visitor_->VisitSchemas(schemas, attr_names, attr_values, has_attr);
 }
 
-absl::Status VectorizedTraverser::VisitEntities(
-    const DataSliceImpl& entities, const DataItem& schema,
-    const ObjectSchemaFlags& is_object_schema) {
+absl::Status VectorizedTraverser::VisitEntities(const DataSliceImpl& entities,
+                                                const DataItem& schema,
+                                                bool is_object_schema) {
   ASSIGN_OR_RETURN(EntitySchemaInfo info,
                    GetEntitySchemaInfo(schema, databag_, fallbacks_));
   if (const auto* list_info = std::get_if<ListSchemaInfo>(&info)) {
@@ -468,8 +502,10 @@ absl::Status VectorizedTraverser::VisitEntities(
                       dict_info->values_schema, is_object_schema);
   }
   const auto& object_info = std::get<ObjectSchemaInfo>(info);
-  SliceAttributeTable::Builder builder(entities.size(),
-                                       object_info.attr_names.size());
+  std::vector<absl::string_view> attr_names;
+  std::vector<DataSliceImpl> attr_values;
+  attr_names.reserve(object_info.attr_names.size());
+  attr_values.reserve(object_info.attr_names.size());
   for (const DataItem& attr_name_item : object_info.attr_names) {
     absl::string_view attr_name = attr_name_item.value<arolla::Text>().view();
     ASSIGN_OR_RETURN(DataItem attr_schema,
@@ -477,36 +513,31 @@ absl::Status VectorizedTraverser::VisitEntities(
     ASSIGN_OR_RETURN(DataSliceImpl values,
                      databag_.GetAttr(entities, attr_name, fallbacks_));
     ASSIGN_OR_RETURN(values, GetValues(values, attr_schema));
-    builder.Add(attr_name, std::move(values));
+    attr_names.push_back(attr_name);
+    attr_values.push_back(std::move(values));
   }
-  SliceAttributeTable attrs = std::move(builder).Build();
-  for (int64_t i = 0; i < entities.size(); ++i) {
-    RETURN_IF_ERROR(visitor_->VisitObject(entities[i], schema,
-                                          is_object_schema[i], attrs.NamesOf(i),
-                                          attrs.ValuesOf(i)));
-  }
-  return absl::OkStatus();
+  return visitor_->VisitEntities(entities, schema, is_object_schema, attr_names,
+                                 attr_values);
 }
 
-absl::Status VectorizedTraverser::VisitLists(
-    const DataSliceImpl& lists, const DataItem& schema,
-    const DataItem& item_schema, const ObjectSchemaFlags& is_object_schema) {
+absl::Status VectorizedTraverser::VisitLists(const DataSliceImpl& lists,
+                                             const DataItem& schema,
+                                             const DataItem& item_schema,
+                                             bool is_object_schema) {
   ASSIGN_OR_RETURN(
       (auto [items, edge]),
       databag_.ExplodeLists(lists, DataBagImpl::ListRange(), fallbacks_));
   ASSIGN_OR_RETURN(DataSliceImpl converted_items,
                    GetValues(items, item_schema));
-  for (int64_t i = 0; i < lists.size(); ++i) {
-    RETURN_IF_ERROR(visitor_->VisitList(lists[i], schema, is_object_schema[i],
-                                        ChildItems(converted_items, edge, i)));
-  }
-  return absl::OkStatus();
+  return visitor_->VisitLists(lists, schema, is_object_schema, converted_items,
+                              edge);
 }
 
-absl::Status VectorizedTraverser::VisitDicts(
-    const DataSliceImpl& dicts, const DataItem& schema,
-    const DataItem& keys_schema, const DataItem& values_schema,
-    const ObjectSchemaFlags& is_object_schema) {
+absl::Status VectorizedTraverser::VisitDicts(const DataSliceImpl& dicts,
+                                             const DataItem& schema,
+                                             const DataItem& keys_schema,
+                                             const DataItem& values_schema,
+                                             bool is_object_schema) {
   ASSIGN_OR_RETURN((auto [keys, edge]),
                    databag_.GetDictKeys(dicts, fallbacks_));
   // Values are returned in the same order as keys.
@@ -515,20 +546,21 @@ absl::Status VectorizedTraverser::VisitDicts(
   ASSIGN_OR_RETURN(DataSliceImpl converted_keys, GetValues(keys, keys_schema));
   ASSIGN_OR_RETURN(DataSliceImpl converted_values,
                    GetValues(values_and_edge.first, values_schema));
-  for (int64_t i = 0; i < dicts.size(); ++i) {
-    RETURN_IF_ERROR(visitor_->VisitDict(dicts[i], schema, is_object_schema[i],
-                                        ChildItems(converted_keys, edge, i),
-                                        ChildItems(converted_values, edge, i)));
-  }
-  return absl::OkStatus();
+  return visitor_->VisitDicts(dicts, schema, is_object_schema, converted_keys,
+                              converted_values, edge);
 }
 
 absl::Status VectorizedTraverser::VisitObjectsWithSchemasInBigAllocation(
     const DataSliceImpl& objects, const DataSliceImpl& schemas) {
-  ASSIGN_OR_RETURN(std::vector<DataItem> attr_names,
+  ASSIGN_OR_RETURN(std::vector<DataItem> attr_name_items,
                    GetSchemasAttrNames(schemas, databag_, fallbacks_));
-  SliceAttributeTable::Builder builder(objects.size(), attr_names.size());
-  for (const DataItem& attr_name_item : attr_names) {
+  std::vector<absl::string_view> attr_names;
+  std::vector<DataSliceImpl> attr_values;
+  std::vector<DataSliceImpl> has_attr;
+  attr_names.reserve(attr_name_items.size());
+  attr_values.reserve(attr_name_items.size());
+  has_attr.reserve(attr_name_items.size());
+  for (const DataItem& attr_name_item : attr_name_items) {
     DCHECK(!IsContainerSchemaAttrName(attr_name_item));
     if (IsSchemaAnnotationAttrName(attr_name_item)) {
       continue;
@@ -543,15 +575,12 @@ absl::Status VectorizedTraverser::VisitObjectsWithSchemasInBigAllocation(
     ASSIGN_OR_RETURN(DataSliceImpl values,
                      databag_.GetAttr(objects, attr_name, fallbacks_));
     ASSIGN_OR_RETURN(values, GetValues(values, attr_schemas));
-    builder.Add(attr_name, std::move(values), std::move(attr_schemas));
+    attr_names.push_back(attr_name);
+    attr_values.push_back(std::move(values));
+    has_attr.push_back(std::move(attr_schemas));
   }
-  SliceAttributeTable attrs = std::move(builder).Build();
-  for (int64_t i = 0; i < objects.size(); ++i) {
-    RETURN_IF_ERROR(visitor_->VisitObject(objects[i], schemas[i],
-                                          /*is_object_schema=*/true,
-                                          attrs.NamesOf(i), attrs.ValuesOf(i)));
-  }
-  return absl::OkStatus();
+  return visitor_->VisitObjects(objects, schemas, attr_names, attr_values,
+                                has_attr);
 }
 
 absl::Status VectorizedTraverser::VisitInReverseTopologicalOrder() {

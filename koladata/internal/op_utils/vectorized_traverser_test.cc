@@ -1754,5 +1754,66 @@ TEST_P(VectorizedTraverserTest,
                          "INT32 while the actual content has type STRING")));
 }
 
+TEST_P(VectorizedTraverserTest, MixedObjectAndEntitySchemaInSameSlice) {
+  auto db = DataBagImpl::CreateEmptyDatabag();
+  auto roots = AllocateEmptyObjects(2);
+  auto holders = AllocateEmptyObjects(2);
+  auto children = AllocateEmptyObjects(2);
+  auto root_schema = AllocateSchema();
+  auto holder_schema = AllocateSchema();
+  auto child_schema = AllocateSchema();
+
+  SetSchemaTriples(*db,
+                   {{root_schema,
+                     {{"obj_ref", DataItem(schema::kObject)},
+                      {"holder", holder_schema}}},
+                    {holder_schema, {{"child", child_schema}}},
+                    {child_schema, {{"x", DataItem(schema::kInt32)}}}});
+  SetDataTriples(
+      *db,
+      {{roots[0], {{"obj_ref", children[0]}, {"holder", holders[0]}}},
+       {roots[1], {{"holder", holders[1]}}},
+       {holders[0], {{"child", children[0]}}},
+       {holders[1], {{"child", children[1]}}},
+       {children[0], {{schema::kSchemaAttr, child_schema}, {"x", DataItem(1)}}},
+       {children[1], {{"x", DataItem(2)}}}});
+
+  class RecordingEntitiesVisitor : public NoOpVisitor {
+   public:
+    absl::Status VisitEntities(
+        const DataSliceImpl& entities, const DataItem& schema,
+        bool is_object_schema, absl::Span<const absl::string_view> attr_names,
+        absl::Span<const DataSliceImpl> attr_values) override {
+      entity_calls_.emplace_back(
+          std::vector<DataItem>(entities.begin(), entities.end()),
+          is_object_schema);
+      return NoOpVisitor::VisitEntities(entities, schema, is_object_schema,
+                                        attr_names, attr_values);
+    }
+
+    const std::vector<std::pair<std::vector<DataItem>, bool>>& entity_calls()
+        const {
+      return entity_calls_;
+    }
+
+   private:
+    std::vector<std::pair<std::vector<DataItem>, bool>> entity_calls_;
+  };
+
+  auto visitor = std::make_shared<RecordingEntitiesVisitor>();
+  ASSERT_OK(TraverseSlice(roots, root_schema, db,
+                          std::static_pointer_cast<NoOpVisitor>(visitor)));
+  // `children[0]` (reached via OBJECT + entity) and `children[1]` (entity only)
+  // are freed together in one slice and split into separate VisitEntities calls
+  // with `is_object_schema = true` and `false` respectively.
+  EXPECT_THAT(
+      visitor->entity_calls(),
+      UnorderedElementsAre(
+          Pair(UnorderedElementsAre(children[0]), true),
+          Pair(UnorderedElementsAre(children[1]), false),
+          Pair(UnorderedElementsAre(holders[0], holders[1]), false),
+          Pair(UnorderedElementsAre(roots[0], roots[1]), false)));
+}
+
 }  // namespace
 }  // namespace koladata::internal

@@ -55,8 +55,9 @@ namespace koladata::internal {
 //    Unlike DFS post-order (which is inherently one-node-at-a-time and needs an
 //    explicit recursion stack), Kahn's algorithm processes entire slices of
 //    freed objects in batch without materializing the graph in memory.
-// 3. VisitInReverseTopologicalOrder: Post-order visit (`VisitSchema`,
-//    `VisitList`, `VisitDict`, `VisitObject`) from leaves to roots.
+// 3. VisitInReverseTopologicalOrder: Post-order visit (`VisitSchemas`,
+//    `VisitLists`, `VisitDicts`, `VisitEntities`, `VisitObjects`) from leaves
+//    to roots.
 //
 // Stages 1 and 2 enumerate edges with the same `VectorizedTraverseHelper` and
 // differ only in what they do with each `Transition`: stage 1 previsits and
@@ -97,18 +98,6 @@ class VectorizedTraverser {
     bool is_object_schema = false;
     DataSliceImpl object_schemas;
     DataItem token;
-  };
-
-  // Tells, for each object of a slice with a single schema, whether the schema
-  // was taken from `__schema__`.
-  struct ObjectSchemaFlags {
-    // True iff the schemas of all objects were taken from `__schema__`.
-    bool all = false;
-    // Otherwise, present for the objects whose schema was taken from
-    // `__schema__`.
-    DataSliceImpl mask;
-
-    bool operator[](int64_t i) const { return all || mask.present(i); }
   };
 
   using Transition = vectorized_traverser_internal::Transition;
@@ -216,25 +205,19 @@ class VectorizedTraverser {
 
   absl::Status Visit(const QueuedSlice& slice);
 
-  absl::StatusOr<ObjectSchemaFlags> GetObjectSchemaFlags(
-      const QueuedSlice& slice) const;
-
   // `schemas` are schemas from a single allocation.
   absl::Status VisitSchemas(const DataSliceImpl& schemas);
 
   // `entities` are dense ObjectIds with the entity schema `schema`.
   absl::Status VisitEntities(const DataSliceImpl& entities,
-                             const DataItem& schema,
-                             const ObjectSchemaFlags& is_object_schema);
+                             const DataItem& schema, bool is_object_schema);
 
   absl::Status VisitLists(const DataSliceImpl& lists, const DataItem& schema,
-                          const DataItem& item_schema,
-                          const ObjectSchemaFlags& is_object_schema);
+                          const DataItem& item_schema, bool is_object_schema);
 
   absl::Status VisitDicts(const DataSliceImpl& dicts, const DataItem& schema,
                           const DataItem& keys_schema,
-                          const DataItem& values_schema,
-                          const ObjectSchemaFlags& is_object_schema);
+                          const DataItem& values_schema, bool is_object_schema);
 
   // `objects` are dense ObjectIds with their `__schema__`s `schemas` from a
   // single big allocation.

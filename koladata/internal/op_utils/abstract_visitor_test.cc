@@ -14,8 +14,10 @@
 //
 #include "koladata/internal/op_utils/abstract_visitor.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -27,7 +29,9 @@
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "arolla/dense_array/dense_array.h"
+#include "arolla/dense_array/edge.h"
 #include "arolla/qtype/qtype_traits.h"
+#include "arolla/util/unit.h"
 #include "koladata/internal/data_item.h"
 #include "koladata/internal/data_slice.h"
 #include "koladata/internal/dtype.h"
@@ -336,6 +340,192 @@ TEST(AbstractVisitorTest, DefaultGetValuesPerItemSchemas) {
     EXPECT_THAT(visitor.calls(),
                 ElementsAre(Pair(DataItem(1), s0), Pair(DataItem(2), s1)));
   }
+}
+
+class RecordingVisitVisitor : public NoOpVisitor {
+ public:
+  struct ListCall {
+    DataItem list;
+    DataItem schema;
+    bool is_object_schema;
+    std::vector<DataItem> items;
+  };
+  struct DictCall {
+    DataItem dict;
+    DataItem schema;
+    bool is_object_schema;
+    std::vector<DataItem> keys;
+    std::vector<DataItem> values;
+  };
+  struct AttrCall {
+    DataItem item;
+    DataItem schema;
+    bool is_object_schema;
+    std::vector<std::pair<std::string, DataItem>> attrs;
+  };
+
+  absl::Status VisitList(const DataItem& list, const DataItem& schema,
+                         bool is_object_schema,
+                         const DataSliceImpl& items) override {
+    list_calls_.push_back({list, schema, is_object_schema,
+                           std::vector<DataItem>(items.begin(), items.end())});
+    return absl::OkStatus();
+  }
+
+  absl::Status VisitDict(const DataItem& dict, const DataItem& schema,
+                         bool is_object_schema, const DataSliceImpl& keys,
+                         const DataSliceImpl& values) override {
+    dict_calls_.push_back(
+        {dict, schema, is_object_schema,
+         std::vector<DataItem>(keys.begin(), keys.end()),
+         std::vector<DataItem>(values.begin(), values.end())});
+    return absl::OkStatus();
+  }
+
+  absl::Status VisitObject(const DataItem& object, const DataItem& schema,
+                           bool is_object_schema,
+                           absl::Span<const absl::string_view> attr_names,
+                           absl::Span<const DataItem> attr_values) override {
+    std::vector<std::pair<std::string, DataItem>> attrs;
+    for (size_t i = 0; i < attr_names.size(); ++i) {
+      attrs.emplace_back(std::string(attr_names[i]), attr_values[i]);
+    }
+    object_calls_.push_back(
+        {object, schema, is_object_schema, std::move(attrs)});
+    return absl::OkStatus();
+  }
+
+  absl::Status VisitSchema(const DataItem& item, const DataItem& schema,
+                           bool is_object_schema,
+                           absl::Span<const absl::string_view> attr_names,
+                           absl::Span<const DataItem> attr_schema) override {
+    std::vector<std::pair<std::string, DataItem>> attrs;
+    for (size_t i = 0; i < attr_names.size(); ++i) {
+      attrs.emplace_back(std::string(attr_names[i]), attr_schema[i]);
+    }
+    schema_calls_.push_back({item, schema, is_object_schema, std::move(attrs)});
+    return absl::OkStatus();
+  }
+
+  const std::vector<ListCall>& list_calls() const { return list_calls_; }
+  const std::vector<DictCall>& dict_calls() const { return dict_calls_; }
+  const std::vector<AttrCall>& object_calls() const { return object_calls_; }
+  const std::vector<AttrCall>& schema_calls() const { return schema_calls_; }
+
+ private:
+  std::vector<ListCall> list_calls_;
+  std::vector<DictCall> dict_calls_;
+  std::vector<AttrCall> object_calls_;
+  std::vector<AttrCall> schema_calls_;
+};
+
+TEST(AbstractVisitorTest, DefaultVisitLists) {
+  RecordingVisitVisitor visitor;
+  DataSliceImpl lists =
+      DataSliceImpl::ObjectsFromAllocation(AllocateLists(2), 2);
+  DataItem schema(AllocateExplicitSchema());
+  DataSliceImpl items =
+      DataSliceImpl::Create(CreateDenseArray<int32_t>({10, 20, 30}));
+  ASSERT_OK_AND_ASSIGN(auto edge, arolla::DenseArrayEdge::FromSplitPoints(
+                                      CreateDenseArray<int64_t>({0, 2, 3})));
+  ASSERT_OK(visitor.VisitLists(lists, schema, /*is_object_schema=*/true, items,
+                               edge));
+  ASSERT_EQ(visitor.list_calls().size(), 2);
+  EXPECT_EQ(visitor.list_calls()[0].list, lists[0]);
+  EXPECT_EQ(visitor.list_calls()[0].schema, schema);
+  EXPECT_TRUE(visitor.list_calls()[0].is_object_schema);
+  EXPECT_THAT(visitor.list_calls()[0].items,
+              ElementsAre(DataItem(10), DataItem(20)));
+  EXPECT_EQ(visitor.list_calls()[1].list, lists[1]);
+  EXPECT_EQ(visitor.list_calls()[1].schema, schema);
+  EXPECT_TRUE(visitor.list_calls()[1].is_object_schema);
+  EXPECT_THAT(visitor.list_calls()[1].items, ElementsAre(DataItem(30)));
+}
+
+TEST(AbstractVisitorTest, DefaultVisitDicts) {
+  RecordingVisitVisitor visitor;
+  DataSliceImpl dicts =
+      DataSliceImpl::ObjectsFromAllocation(AllocateDicts(2), 2);
+  DataItem schema(AllocateExplicitSchema());
+  DataSliceImpl keys = DataSliceImpl::Create(CreateDenseArray<int32_t>({1, 2}));
+  DataSliceImpl values =
+      DataSliceImpl::Create(CreateDenseArray<int32_t>({100, 200}));
+  ASSERT_OK_AND_ASSIGN(auto edge, arolla::DenseArrayEdge::FromSplitPoints(
+                                      CreateDenseArray<int64_t>({0, 0, 2})));
+  ASSERT_OK(visitor.VisitDicts(dicts, schema, /*is_object_schema=*/true, keys,
+                               values, edge));
+  ASSERT_EQ(visitor.dict_calls().size(), 2);
+  EXPECT_EQ(visitor.dict_calls()[0].dict, dicts[0]);
+  EXPECT_EQ(visitor.dict_calls()[0].schema, schema);
+  EXPECT_TRUE(visitor.dict_calls()[0].is_object_schema);
+  EXPECT_TRUE(visitor.dict_calls()[0].keys.empty());
+  EXPECT_EQ(visitor.dict_calls()[1].dict, dicts[1]);
+  EXPECT_EQ(visitor.dict_calls()[1].schema, schema);
+  EXPECT_TRUE(visitor.dict_calls()[1].is_object_schema);
+  EXPECT_THAT(visitor.dict_calls()[1].keys,
+              ElementsAre(DataItem(1), DataItem(2)));
+  EXPECT_THAT(visitor.dict_calls()[1].values,
+              ElementsAre(DataItem(100), DataItem(200)));
+}
+
+TEST(AbstractVisitorTest, DefaultVisitEntities) {
+  RecordingVisitVisitor visitor;
+  DataSliceImpl entities = DataSliceImpl::AllocateEmptyObjects(2);
+  DataItem schema(AllocateExplicitSchema());
+  std::vector<absl::string_view> names = {"a", "b"};
+  std::vector<DataSliceImpl> values = {
+      DataSliceImpl::Create(CreateDenseArray<int32_t>({1, 2})),
+      DataSliceImpl::Create(CreateDenseArray<int32_t>({std::nullopt, 4})),
+  };
+  ASSERT_OK(visitor.VisitEntities(entities, schema, /*is_object_schema=*/false,
+                                  names, values));
+  ASSERT_EQ(visitor.object_calls().size(), 2);
+  EXPECT_EQ(visitor.object_calls()[0].item, entities[0]);
+  EXPECT_EQ(visitor.object_calls()[0].schema, schema);
+  EXPECT_FALSE(visitor.object_calls()[0].is_object_schema);
+  EXPECT_THAT(visitor.object_calls()[0].attrs,
+              ElementsAre(Pair("a", DataItem(1)), Pair("b", DataItem())));
+  EXPECT_EQ(visitor.object_calls()[1].item, entities[1]);
+  EXPECT_EQ(visitor.object_calls()[1].schema, schema);
+  EXPECT_FALSE(visitor.object_calls()[1].is_object_schema);
+  EXPECT_THAT(visitor.object_calls()[1].attrs,
+              ElementsAre(Pair("a", DataItem(2)), Pair("b", DataItem(4))));
+}
+
+TEST(AbstractVisitorTest, DefaultVisitObjectsAndSchemas) {
+  RecordingVisitVisitor visitor;
+  DataSliceImpl objs = DataSliceImpl::AllocateEmptyObjects(2);
+  DataSliceImpl schemas = DataSliceImpl::Create(CreateDenseArray<ObjectId>(
+      {AllocateExplicitSchema(), AllocateExplicitSchema()}));
+  std::vector<absl::string_view> names = {"a"};
+  std::vector<DataSliceImpl> values = {
+      DataSliceImpl::Create(CreateDenseArray<int32_t>({1, std::nullopt}))};
+  std::vector<DataSliceImpl> has_attr = {DataSliceImpl::Create(
+      CreateDenseArray<arolla::Unit>({arolla::kUnit, std::nullopt}))};
+
+  ASSERT_OK(visitor.VisitObjects(objs, schemas, names, values, has_attr));
+  ASSERT_EQ(visitor.object_calls().size(), 2);
+  EXPECT_EQ(visitor.object_calls()[0].item, objs[0]);
+  EXPECT_TRUE(visitor.object_calls()[0].is_object_schema);
+  EXPECT_EQ(visitor.object_calls()[0].schema, schemas[0]);
+  EXPECT_THAT(visitor.object_calls()[0].attrs,
+              ElementsAre(Pair("a", DataItem(1))));
+  EXPECT_EQ(visitor.object_calls()[1].item, objs[1]);
+  EXPECT_TRUE(visitor.object_calls()[1].is_object_schema);
+  EXPECT_EQ(visitor.object_calls()[1].schema, schemas[1]);
+  EXPECT_TRUE(visitor.object_calls()[1].attrs.empty());
+
+  ASSERT_OK(visitor.VisitSchemas(schemas, names, values, has_attr));
+  ASSERT_EQ(visitor.schema_calls().size(), 2);
+  EXPECT_EQ(visitor.schema_calls()[0].item, schemas[0]);
+  EXPECT_FALSE(visitor.schema_calls()[0].is_object_schema);
+  EXPECT_EQ(visitor.schema_calls()[0].schema, DataItem(schema::kSchema));
+  EXPECT_THAT(visitor.schema_calls()[0].attrs,
+              ElementsAre(Pair("a", DataItem(1))));
+  EXPECT_EQ(visitor.schema_calls()[1].item, schemas[1]);
+  EXPECT_FALSE(visitor.schema_calls()[1].is_object_schema);
+  EXPECT_EQ(visitor.schema_calls()[1].schema, DataItem(schema::kSchema));
+  EXPECT_TRUE(visitor.schema_calls()[1].attrs.empty());
 }
 
 }  // namespace

@@ -14,6 +14,7 @@
 //
 #include "koladata/internal/op_utils/abstract_visitor.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <type_traits>
@@ -21,16 +22,23 @@
 
 #include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
+#include "absl/status/status.h"
 #include "arolla/util/status_macros_backport.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "arolla/dense_array/dense_array.h"
+#include "arolla/dense_array/edge.h"
 #include "arolla/qexpr/eval_context.h"
 #include "arolla/qexpr/operators/dense_array/logic_ops.h"
 #include "arolla/qtype/qtype_traits.h"
 #include "koladata/internal/data_item.h"
 #include "koladata/internal/data_slice.h"
+#include "koladata/internal/dtype.h"
 #include "koladata/internal/object_id.h"
 #include "koladata/internal/op_utils/group_by_utils.h"
+#include "koladata/internal/op_utils/slice_attribute_table.h"
+#include "koladata/internal/op_utils/vectorized_traverser_utils.h"
 #include "koladata/internal/slice_builder.h"
 
 namespace koladata::internal {
@@ -125,6 +133,99 @@ absl::StatusOr<DataSliceImpl> AbstractVisitor::PrevisitObjectSchemas(
     const DataSliceImpl& objects, const DataSliceImpl& schemas,
     const DataItem& token) {
   return DataSliceImpl::Create(objects.size(), token);
+}
+
+absl::Status AbstractVisitor::VisitLists(const DataSliceImpl& lists,
+                                         const DataItem& schema,
+                                         bool is_object_schema,
+                                         const DataSliceImpl& items,
+                                         const arolla::DenseArrayEdge& edge) {
+  DCHECK_EQ(edge.edge_type(), arolla::DenseArrayEdge::SPLIT_POINTS);
+  DCHECK_EQ(edge.parent_size(), lists.size());
+  DCHECK_EQ(edge.child_size(), items.size());
+  for (int64_t i = 0; i < lists.size(); ++i) {
+    RETURN_IF_ERROR(
+        VisitList(lists[i], schema, is_object_schema,
+                  vectorized_traverser_internal::ChildItems(items, edge, i)));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status AbstractVisitor::VisitDicts(const DataSliceImpl& dicts,
+                                         const DataItem& schema,
+                                         bool is_object_schema,
+                                         const DataSliceImpl& keys,
+                                         const DataSliceImpl& values,
+                                         const arolla::DenseArrayEdge& edge) {
+  DCHECK_EQ(edge.edge_type(), arolla::DenseArrayEdge::SPLIT_POINTS);
+  DCHECK_EQ(edge.parent_size(), dicts.size());
+  DCHECK_EQ(edge.child_size(), keys.size());
+  DCHECK_EQ(keys.size(), values.size());
+  for (int64_t i = 0; i < dicts.size(); ++i) {
+    RETURN_IF_ERROR(
+        VisitDict(dicts[i], schema, is_object_schema,
+                  vectorized_traverser_internal::ChildItems(keys, edge, i),
+                  vectorized_traverser_internal::ChildItems(values, edge, i)));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status AbstractVisitor::VisitEntities(
+    const DataSliceImpl& entities, const DataItem& schema,
+    bool is_object_schema, absl::Span<const absl::string_view> attr_names,
+    absl::Span<const DataSliceImpl> attr_values) {
+  DCHECK_EQ(attr_names.size(), attr_values.size());
+  SliceAttributeTable::Builder builder(entities.size(), attr_names.size());
+  for (size_t k = 0; k < attr_names.size(); ++k) {
+    builder.Add(attr_names[k], attr_values[k]);
+  }
+  SliceAttributeTable attrs = std::move(builder).Build();
+  for (int64_t i = 0; i < entities.size(); ++i) {
+    RETURN_IF_ERROR(VisitObject(entities[i], schema, is_object_schema,
+                                attrs.NamesOf(i), attrs.ValuesOf(i)));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status AbstractVisitor::VisitObjects(
+    const DataSliceImpl& objects, const DataSliceImpl& schemas,
+    absl::Span<const absl::string_view> attr_names,
+    absl::Span<const DataSliceImpl> attr_values,
+    absl::Span<const DataSliceImpl> has_attr) {
+  DCHECK_EQ(objects.size(), schemas.size());
+  DCHECK_EQ(attr_names.size(), attr_values.size());
+  DCHECK_EQ(attr_names.size(), has_attr.size());
+  SliceAttributeTable::Builder builder(objects.size(), attr_names.size());
+  for (size_t k = 0; k < attr_names.size(); ++k) {
+    builder.Add(attr_names[k], attr_values[k], has_attr[k]);
+  }
+  SliceAttributeTable attrs = std::move(builder).Build();
+  for (int64_t i = 0; i < objects.size(); ++i) {
+    RETURN_IF_ERROR(VisitObject(objects[i], schemas[i],
+                                /*is_object_schema=*/true, attrs.NamesOf(i),
+                                attrs.ValuesOf(i)));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status AbstractVisitor::VisitSchemas(
+    const DataSliceImpl& schemas,
+    absl::Span<const absl::string_view> attr_names,
+    absl::Span<const DataSliceImpl> attr_values,
+    absl::Span<const DataSliceImpl> has_attr) {
+  DCHECK_EQ(attr_names.size(), attr_values.size());
+  DCHECK_EQ(attr_names.size(), has_attr.size());
+  SliceAttributeTable::Builder builder(schemas.size(), attr_names.size());
+  for (size_t k = 0; k < attr_names.size(); ++k) {
+    builder.Add(attr_names[k], attr_values[k], has_attr[k]);
+  }
+  SliceAttributeTable attrs = std::move(builder).Build();
+  for (int64_t i = 0; i < schemas.size(); ++i) {
+    RETURN_IF_ERROR(VisitSchema(schemas[i], DataItem(schema::kSchema),
+                                /*is_object_schema=*/false, attrs.NamesOf(i),
+                                attrs.ValuesOf(i)));
+  }
+  return absl::OkStatus();
 }
 
 absl::StatusOr<DataSliceImpl> SameTokenForAllObjects(const DataSliceImpl& ds) {
