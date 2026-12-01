@@ -163,17 +163,18 @@ absl::StatusOr<std::vector<PyObject*>> DataClassesUtil::GetDictValues(
   values.reserve(attr_names.size());
   for (absl::string_view attr_name : attr_names) {
     ASSIGN_OR_RETURN(PyObject * py_attr_name, GetPyStr(attr_name));
-    PyObject* py_value = PyDict_GetItemWithError(py_dict, py_attr_name);
-    if (py_value == nullptr) {
-      if (PyErr_Occurred()) {
-        return arolla::python::StatusWithRawPyErr(
-            absl::StatusCode::kInvalidArgument,
-            absl::StrFormat("could not get attr %s", attr_name));
-      }
+    PyObject* py_value = nullptr;
+    const int found = PyDict_GetItemRef(py_dict, py_attr_name, &py_value);
+    if (found < 0) {
+      return arolla::python::StatusWithRawPyErr(
+          absl::StatusCode::kInvalidArgument,
+          absl::StrFormat("could not get attr %s", attr_name));
+    }
+    if (found == 0) {
       values.push_back(Py_None);
       continue;
     }
-    owned_values_.push_back(PyObjectPtr::NewRef(py_value));
+    owned_values_.push_back(PyObjectPtr::Own(py_value));
     values.push_back(py_value);
   }
   return values;
