@@ -199,6 +199,48 @@ cc_test(
 )
 
 cc_library(
+    name = "bound_functor",
+    srcs = ["bound_functor.cc"],
+    hdrs = ["bound_functor.h"],
+    deps = [
+        ":call",
+        "//koladata:data_slice",
+        "//koladata:data_slice_qtype",
+        "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@com_google_arolla//arolla/derived_qtype",
+        "@com_google_arolla//arolla/qtype",
+    ],
+)
+
+cc_test(
+    name = "bound_functor_test",
+    srcs = ["bound_functor_test.cc"],
+    deps = [
+        ":bound_functor",
+        ":functor",
+        ":signature_utils",
+        "//koladata:data_slice",
+        "//koladata:data_slice_qtype",
+        "//koladata/expr:expr_operators",
+        "//koladata/testing:test_env",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/types:span",
+        "@com_google_arolla//arolla/derived_qtype",
+        "@com_google_arolla//arolla/expr",
+        "@com_google_arolla//arolla/expr/operators/all",
+        "@com_google_arolla//arolla/qexpr/operators/all",
+        "@com_google_arolla//arolla/qtype",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "call",
     srcs = ["call.cc"],
     hdrs = ["call.h"],
