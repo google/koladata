@@ -979,6 +979,126 @@ class KodaInternalParallelTransformTest(absltest.TestCase):
     )
     self.assertEqual(expr_eval.get_compilation_cache_stats().misses, before)
 
+  def test_while_and_for_no_recompilation(self):
+    while_fn = user_facing_kd.fn(
+        lambda limit: user_facing_kd.functor.while_(
+            lambda n, limit: n < limit,
+            lambda n, limit: user_facing_kd.namedtuple(
+                yields=user_facing_kd.iterables.make(n), n=n + 1
+            ),
+            yields=user_facing_kd.iterables.make(),
+            n=0,
+            limit=limit,
+        )
+    )
+    self.assertEqual(
+        list(
+            user_facing_kd.parallel.yield_multithreaded(
+                while_fn, ds(3), max_threads=2
+            )
+        ),
+        [0, 1, 2],
+    )
+    before = expr_eval.get_compilation_cache_stats().misses
+    self.assertEqual(
+        list(
+            user_facing_kd.parallel.yield_multithreaded(
+                while_fn, ds(4), max_threads=2
+            )
+        ),
+        [0, 1, 2, 3],
+    )
+    self.assertEqual(expr_eval.get_compilation_cache_stats().misses, before)
+
+    for_fn = user_facing_kd.fn(
+        lambda items: user_facing_kd.functor.for_(
+            items,
+            lambda x, total: user_facing_kd.namedtuple(
+                yields=user_facing_kd.iterables.make(x + total),
+                total=total + x,
+            ),
+            finalize_fn=lambda total: user_facing_kd.namedtuple(
+                yields=user_facing_kd.iterables.make(total)
+            ),
+            condition_fn=lambda total: total < 100,
+            yields=user_facing_kd.iterables.make(),
+            total=0,
+        )
+    )
+    self.assertEqual(
+        list(
+            user_facing_kd.parallel.yield_multithreaded(
+                for_fn, user_facing_kd.iterables.make(1, 2), max_threads=2
+            )
+        ),
+        [1, 3, 3],
+    )
+    items_2 = user_facing_kd.iterables.make(5, 6, 7)
+    before = expr_eval.get_compilation_cache_stats().misses
+    self.assertEqual(
+        list(
+            user_facing_kd.parallel.yield_multithreaded(
+                for_fn, items_2, max_threads=2
+            )
+        ),
+        [5, 11, 18, 18],
+    )
+    self.assertEqual(expr_eval.get_compilation_cache_stats().misses, before)
+
+    while_returns_fn = user_facing_kd.fn(
+        lambda limit: user_facing_kd.functor.while_(
+            lambda n, limit, returns: n < limit,
+            lambda n, limit, returns: user_facing_kd.namedtuple(
+                returns=returns + n, n=n + 1
+            ),
+            returns=0,
+            n=0,
+            limit=limit,
+        )
+    )
+    testing.assert_equal(
+        user_facing_kd.parallel.call_multithreaded(
+            while_returns_fn, ds(4), max_threads=2
+        ),
+        ds(6),
+    )
+    before = expr_eval.get_compilation_cache_stats().misses
+    testing.assert_equal(
+        user_facing_kd.parallel.call_multithreaded(
+            while_returns_fn, ds(5), max_threads=2
+        ),
+        ds(10),
+    )
+    self.assertEqual(expr_eval.get_compilation_cache_stats().misses, before)
+
+    for_returns_fn = user_facing_kd.fn(
+        lambda items: user_facing_kd.functor.for_(
+            items,
+            lambda x, returns: user_facing_kd.namedtuple(returns=returns + x),
+            finalize_fn=lambda returns: user_facing_kd.namedtuple(
+                returns=returns * 2
+            ),
+            condition_fn=lambda returns: returns < 100,
+            returns=0,
+        )
+    )
+    testing.assert_equal(
+        user_facing_kd.parallel.call_multithreaded(
+            for_returns_fn, user_facing_kd.iterables.make(1, 2), max_threads=2
+        ),
+        ds(6),
+    )
+    before = expr_eval.get_compilation_cache_stats().misses
+    testing.assert_equal(
+        user_facing_kd.parallel.call_multithreaded(
+            for_returns_fn,
+            user_facing_kd.iterables.make(5, 6, 7),
+            max_threads=2,
+        ),
+        ds(36),
+    )
+    self.assertEqual(expr_eval.get_compilation_cache_stats().misses, before)
+
   def test_qtype_signatures(self):
     parallel_transform_config_qtype = expr_eval.eval(
         kde_internal.parallel.get_transform_config_qtype()

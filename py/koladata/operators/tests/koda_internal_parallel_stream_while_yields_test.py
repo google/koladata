@@ -411,6 +411,48 @@ class KodaInternalParallelStreamWhileLoopYieldsChainedTest(
           )
       ).read_all(timeout=1)
 
+  def test_bound_functor(self):
+    bound_cond = kde_internal.functor.make_bound_functor(
+        functor_factories.trace_py_fn(lambda limit, *, n: n <= limit),
+        ds(3),
+    )
+    bound_body = kde_internal.functor.make_bound_functor(
+        functor_factories.trace_py_fn(
+            lambda scale, *, n: arolla.M.namedtuple.make(
+                yields=n * scale, n=n + 1
+            )
+        ),
+        ds(10),
+    )
+    plain_cond = expr_fn(I.n <= 3)
+    plain_body = expr_fn(M.namedtuple.make(yields=I.n * 10, n=I.n + 1))
+
+    # Both bound, and mixed bound/plain combinations.
+    for cond, body in (
+        (bound_cond, bound_body),
+        (bound_cond, plain_body),
+        (plain_cond, bound_body),
+    ):
+      res = expr_eval.eval(
+          _stream_while_yields(
+              default_executor, cond, body, yields=ds(0), n=1
+          )
+      ).read_all(timeout=1)
+      self.assertEqual(res, [0, 10, 20, 30])
+
+    # Error propagation when calling a bound functor fails.
+    bad_bound = kde_internal.functor.make_bound_functor(
+        functor_factories.expr_fn(I.missing_param), ds(1)
+    )
+    with self.assertRaisesRegex(
+        ValueError, 'error occurred while calling `body_fn`'
+    ):
+      expr_eval.eval(
+          _stream_while_yields(
+              default_executor, plain_cond, bad_bound, yields=ds(0), n=1
+          )
+      ).read_all(timeout=1)
+
   def test_non_determinism(self):
     stream_1, stream_2 = expr_eval.eval(
         (

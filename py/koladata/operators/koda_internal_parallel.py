@@ -1895,6 +1895,9 @@ def stream_while(
   )
 
 
+@optools.add_to_registry(
+    via_cc_operator_package=True
+)  # Registered in order to be used in unit tests.
 @optools.as_backend_operator(
     'koda_internal.parallel._stream_for_returns',
     qtype_inference_expr=get_stream_qtype(P.initial_returns),
@@ -1913,6 +1916,9 @@ def _stream_for_returns(
   raise NotImplementedError('implemented in the backend')
 
 
+@optools.add_to_registry(
+    via_cc_operator_package=True
+)  # Registered in order to be used in unit tests.
 @optools.as_backend_operator(
     'koda_internal.parallel._stream_for_yields',
     qtype_inference_expr=get_stream_qtype(P.initial_yields),
@@ -2839,7 +2845,7 @@ def _parallel_stream_reduce_updated_bag(executor, items, initial_value):
 
 
 def _create_loop_condition_wrapping_fn():
-  """Adapts a while condition functor to be called in parallel mode.
+  """Adapts a loop condition functor to be called in parallel mode.
 
   We prepend the executor to the arguments of the condition functor (to support
   the condition functor in the parallel form), and convert the result from a
@@ -2847,20 +2853,19 @@ def _create_loop_condition_wrapping_fn():
   APIs).
 
   Returns:
-    A functor that requires the following variables to be set before evaluation:
-    - fn: The transformed-to-parallel functor to be called.
-    - executor: The executor to be used for the functor call.
+    A functor taking positional-only `(executor, fn)` followed by `*args` and
+    `**kwargs`.
   """
-  V = input_container.InputContainer('V')  # pylint: disable=invalid-name
+  kind_enum = signature_utils.ParameterKind
   I = input_container.InputContainer('I')  # pylint: disable=invalid-name
   return py_functors_base_py_ext.create_functor(
       introspection.pack_expr(
           stream_from_future(
               arolla.abc.bind_op(
                   functor.call,
-                  V.fn,
+                  I.fn,
                   args=M.core.concat_tuples(
-                      M.core.make_tuple(V.executor), I.args
+                      M.core.make_tuple(I.executor), I.args
                   ),
                   kwargs=I.kwargs,
                   return_type_as=as_future(None),
@@ -2868,30 +2873,29 @@ def _create_loop_condition_wrapping_fn():
               )
           )
       ),
-      signature_utils.ARGS_KWARGS_SIGNATURE,
-      fn=_NONE,
-      executor=_NONE,
+      signature_utils.signature([
+          signature_utils.parameter('executor', kind_enum.POSITIONAL_ONLY),
+          signature_utils.parameter('fn', kind_enum.POSITIONAL_ONLY),
+          signature_utils.parameter('args', kind_enum.VAR_POSITIONAL),
+          signature_utils.parameter('kwargs', kind_enum.VAR_KEYWORD),
+      ]),
   )
 
 
 _LOOP_CONDITION_WRAPPING_FN = _create_loop_condition_wrapping_fn()
 
 
-def _create_while_body_wrapping_fn():
-  """Adapts a while body functor to be called in parallel mode.
+def _create_loop_state_update_wrapping_fn():
+  """Adapts a while body or for finalize functor to be called in parallel mode.
 
-  We prepend the executor to the arguments of the body functor (to support
-  the condition functor in the parallel form).
+  We prepend the executor to the arguments of the functor (to support it in
+  the parallel form).
 
   Returns:
-    A functor that requires the following variables to be set before evaluation:
-    - fn: The transformed-to-parallel functor to be called.
-    - executor: The executor to be used for the functor call.
-    - empty_yields_namedtuple: A namedtuple with empty yields/yields_interleaved
-      streams corresponding to the expected return value from the body functor.
+    A functor taking positional-only `(executor, fn, empty_yields_namedtuple)`
+    followed by `**kwargs`.
   """
   kind_enum = signature_utils.ParameterKind
-  V = input_container.InputContainer('V')  # pylint: disable=invalid-name
   I = input_container.InputContainer('I')  # pylint: disable=invalid-name
   # We use call_and_update_namedtuple instead of just call since we do not
   # know which fields will be in the return namedtuple, so we cannot provide
@@ -2900,26 +2904,28 @@ def _create_while_body_wrapping_fn():
       introspection.pack_expr(
           arolla.abc.bind_op(
               functor.call_and_update_namedtuple,
-              V.fn,
-              args=M.core.make_tuple(V.executor),
+              I.fn,
+              args=M.core.make_tuple(I.executor),
               namedtuple_to_update=M.namedtuple.union(
                   I.kwargs,
-                  V.empty_yields_namedtuple,
+                  I.empty_yields_namedtuple,
               ),
               kwargs=I.kwargs,
               **optools.unified_non_deterministic_kwarg(),
           ),
       ),
       signature_utils.signature([
+          signature_utils.parameter('executor', kind_enum.POSITIONAL_ONLY),
+          signature_utils.parameter('fn', kind_enum.POSITIONAL_ONLY),
+          signature_utils.parameter(
+              'empty_yields_namedtuple', kind_enum.POSITIONAL_ONLY
+          ),
           signature_utils.parameter('kwargs', kind_enum.VAR_KEYWORD),
       ]),
-      fn=_NONE,
-      executor=_NONE,
-      empty_yields_namedtuple=_NONE,
   )
 
 
-_WHILE_BODY_WRAPPING_FN = _create_while_body_wrapping_fn()
+_LOOP_STATE_UPDATE_WRAPPING_FN = _create_loop_state_update_wrapping_fn()
 
 
 def _empty_yields_namedtuple(outer_yields, outer_yields_interleaved):
@@ -2965,19 +2971,15 @@ def _parallel_stream_while(
     initial_state,
 ):
   """The parallel version of functor.while_."""
-  transformed_condition_fn = core.clone(
-      _LOOP_CONDITION_WRAPPING_FN,
-      executor=koda_internal_functor.pack_as_literal(executor),
-      fn=koda_internal_functor.pack_as_literal(transformed_condition_fn),
+  transformed_condition_fn = koda_internal_functor.make_bound_functor(
+      _LOOP_CONDITION_WRAPPING_FN, executor, transformed_condition_fn
   )
   empty_yields_namedtuple = _empty_yields_namedtuple(yields, yields_interleaved)
-  transformed_body_fn = core.clone(
-      _WHILE_BODY_WRAPPING_FN,
-      executor=koda_internal_functor.pack_as_literal(executor),
-      fn=koda_internal_functor.pack_as_literal(transformed_body_fn),
-      empty_yields_namedtuple=koda_internal_functor.pack_as_literal(
-          empty_yields_namedtuple
-      ),
+  transformed_body_fn = koda_internal_functor.make_bound_functor(
+      _LOOP_STATE_UPDATE_WRAPPING_FN,
+      executor,
+      transformed_body_fn,
+      empty_yields_namedtuple,
   )
   return arolla.types.DispatchOperator(
       'executor, returns, yields, yields_interleaved, initial_state,'
@@ -3052,14 +3054,10 @@ def _create_for_body_wrapping_fn():
   `x` argument to the parallel form.
 
   Returns:
-    A functor that requires the following variables to be set before evaluation:
-    - fn: The transformed-to-parallel functor to be called.
-    - executor: The executor to be used for the functor call.
-    - empty_yields_namedtuple: A namedtuple with empty yields/yields_interleaved
-      streams corresponding to the expected return value from the body functor.
+    A functor taking positional-only
+    `(executor, fn, empty_yields_namedtuple, x)` followed by `**kwargs`.
   """
   kind_enum = signature_utils.ParameterKind
-  V = input_container.InputContainer('V')  # pylint: disable=invalid-name
   I = input_container.InputContainer('I')  # pylint: disable=invalid-name
   # We use call_and_update_namedtuple instead of just call since we do not
   # know which fields will be in the return namedtuple, so we cannot provide
@@ -3068,72 +3066,29 @@ def _create_for_body_wrapping_fn():
       introspection.pack_expr(
           arolla.abc.bind_op(
               functor.call_and_update_namedtuple,
-              V.fn,
-              args=M.core.make_tuple(V.executor, as_parallel(I.x)),
+              I.fn,
+              args=M.core.make_tuple(I.executor, as_parallel(I.x)),
               namedtuple_to_update=M.namedtuple.union(
                   I.kwargs,
-                  V.empty_yields_namedtuple,
+                  I.empty_yields_namedtuple,
               ),
               kwargs=I.kwargs,
               **optools.unified_non_deterministic_kwarg(),
           ),
       ),
       signature_utils.signature([
+          signature_utils.parameter('executor', kind_enum.POSITIONAL_ONLY),
+          signature_utils.parameter('fn', kind_enum.POSITIONAL_ONLY),
+          signature_utils.parameter(
+              'empty_yields_namedtuple', kind_enum.POSITIONAL_ONLY
+          ),
           signature_utils.parameter('x', kind_enum.POSITIONAL_ONLY),
           signature_utils.parameter('kwargs', kind_enum.VAR_KEYWORD),
       ]),
-      fn=_NONE,
-      executor=_NONE,
-      empty_yields_namedtuple=_NONE,
   )
 
 
 _FOR_BODY_WRAPPING_FN = _create_for_body_wrapping_fn()
-
-
-def _create_for_finalize_wrapping_fn():
-  """Adapts a for finalize functor to be called in parallel mode.
-
-  We prepend the executor to the arguments of the finalize functor (to support
-  the condition functor in the parallel form).
-
-  Returns:
-    A functor that requires the following variables to be set before evaluation:
-    - fn: The transformed-to-parallel functor to be called.
-    - executor: The executor to be used for the functor call.
-    - empty_yields_namedtuple: A namedtuple with empty yields/yields_interleaved
-      streams corresponding to the expected return value from the body functor.
-  """
-  kind_enum = signature_utils.ParameterKind
-  V = input_container.InputContainer('V')  # pylint: disable=invalid-name
-  I = input_container.InputContainer('I')  # pylint: disable=invalid-name
-  # We use call_and_update_namedtuple instead of just call since we do not
-  # know which fields will be in the return namedtuple, so we cannot provide
-  # proper return_type_as.
-  return py_functors_base_py_ext.create_functor(
-      introspection.pack_expr(
-          arolla.abc.bind_op(
-              functor.call_and_update_namedtuple,
-              V.fn,
-              args=M.core.make_tuple(V.executor),
-              namedtuple_to_update=M.namedtuple.union(
-                  I.kwargs,
-                  V.empty_yields_namedtuple,
-              ),
-              kwargs=I.kwargs,
-              **optools.unified_non_deterministic_kwarg(),
-          ),
-      ),
-      signature_utils.signature([
-          signature_utils.parameter('kwargs', kind_enum.VAR_KEYWORD),
-      ]),
-      fn=_NONE,
-      executor=_NONE,
-      empty_yields_namedtuple=_NONE,
-  )
-
-
-_FOR_FINALIZE_WRAPPING_FN = _create_for_finalize_wrapping_fn()
 
 
 # qtype constraints for everything except `executor` are omitted in favor of
@@ -3163,50 +3118,41 @@ def _parallel_stream_for(
 ):
   """The parallel version of functor.for_."""
   empty_yields_namedtuple = _empty_yields_namedtuple(yields, yields_interleaved)
-  transformed_body_fn = core.clone(
+  transformed_body_fn = koda_internal_functor.make_bound_functor(
       _FOR_BODY_WRAPPING_FN,
-      executor=koda_internal_functor.pack_as_literal(executor),
-      fn=koda_internal_functor.pack_as_literal(transformed_body_fn),
-      empty_yields_namedtuple=koda_internal_functor.pack_as_literal(
-          empty_yields_namedtuple
-      ),
+      executor,
+      transformed_body_fn,
+      empty_yields_namedtuple,
   )
   transformed_finalize_fn = arolla.types.DispatchOperator(
-      'executor, empty_yields_namedtuple, finalize_fn, non_deterministic_leaf',
+      'executor, empty_yields_namedtuple, finalize_fn',
       unspecified_case=arolla.types.DispatchCase(
           P.finalize_fn,
           condition=P.finalize_fn == arolla.UNSPECIFIED,
       ),
-      default=_replace_non_deterministic_leaf_with_param(
-          core.clone(
-              _FOR_FINALIZE_WRAPPING_FN,
-              executor=koda_internal_functor.pack_as_literal(P.executor),
-              fn=koda_internal_functor.pack_as_literal(P.finalize_fn),
-              empty_yields_namedtuple=koda_internal_functor.pack_as_literal(
-                  P.empty_yields_namedtuple
-              ),
-          )
+      default=koda_internal_functor.make_bound_functor(
+          _LOOP_STATE_UPDATE_WRAPPING_FN,
+          P.executor,
+          P.finalize_fn,
+          P.empty_yields_namedtuple,
       ),
   )(
       executor,
       empty_yields_namedtuple,
       transformed_finalize_fn,
-      py_boxing.NON_DETERMINISTIC_TOKEN_LEAF,
   )
   transformed_condition_fn = arolla.types.DispatchOperator(
-      'executor, condition_fn, non_deterministic_leaf',
+      'executor, condition_fn',
       unspecified_case=arolla.types.DispatchCase(
           P.condition_fn,
           condition=P.condition_fn == arolla.UNSPECIFIED,
       ),
-      default=_replace_non_deterministic_leaf_with_param(
-          core.clone(
-              _LOOP_CONDITION_WRAPPING_FN,
-              executor=koda_internal_functor.pack_as_literal(P.executor),
-              fn=koda_internal_functor.pack_as_literal(P.condition_fn),
-          )
+      default=koda_internal_functor.make_bound_functor(
+          _LOOP_CONDITION_WRAPPING_FN,
+          P.executor,
+          P.condition_fn,
       ),
-  )(executor, transformed_condition_fn, py_boxing.NON_DETERMINISTIC_TOKEN_LEAF)
+  )(executor, transformed_condition_fn)
   return arolla.types.DispatchOperator(
       'executor, stream, returns, yields, yields_interleaved, initial_state,'
       ' transformed_body_fn, transformed_finalize_fn, transformed_condition_fn,'

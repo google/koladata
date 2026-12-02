@@ -389,6 +389,60 @@ class KodaInternalParallelStreamWhileReturnsTest(parameterized.TestCase):
           )
       ).read_all(timeout=1)
 
+  def test_bound_functor(self):
+    bound_cond = kde_internal.functor.make_bound_functor(
+        functor_factories.trace_py_fn(lambda limit, *, returns, n: n <= limit),
+        ds(5),
+    )
+    bound_body = kde_internal.functor.make_bound_functor(
+        functor_factories.trace_py_fn(
+            lambda step, *, returns, n: arolla.M.namedtuple.make(
+                returns=returns + n, n=n + step
+            )
+        ),
+        ds(2),
+    )
+    plain_cond = expr_fn(I.n <= 5)
+    plain_body = expr_fn(M.namedtuple.make(returns=I.returns + I.n, n=I.n + 2))
+
+    # Both bound, and mixed bound/plain combinations.
+    for cond, body in (
+        (bound_cond, bound_body),
+        (bound_cond, plain_body),
+        (plain_cond, bound_body),
+    ):
+      res = expr_eval.eval(
+          _stream_while_returns(default_executor, cond, body, returns=10, n=1)
+      ).read_all(timeout=1)
+      self.assertEqual(res, [19])
+
+    # Error propagation when calling a bound functor fails.
+    bad_bound = kde_internal.functor.make_bound_functor(
+        functor_factories.expr_fn(I.missing_param), ds(1)
+    )
+    with self.assertRaisesRegex(
+        ValueError, 'error occurred while calling `body_fn`'
+    ):
+      expr_eval.eval(
+          _stream_while_returns(
+              default_executor, plain_cond, bad_bound, returns=10, n=1
+          )
+      ).read_all(timeout=1)
+
+    # Public kd.streams.while_ rejects internal bound functors.
+    with self.assertRaisesRegex(
+        ValueError, 'expected DATA_SLICE, got condition_fn:'
+    ):
+      _ = kde_operators.kde.streams.while_(
+          bound_cond, plain_body, returns=10, n=1
+      )
+    with self.assertRaisesRegex(
+        ValueError, 'expected DATA_SLICE, got body_fn:'
+    ):
+      _ = kde_operators.kde.streams.while_(
+          plain_cond, bound_body, returns=10, n=1
+      )
+
   def test_non_determinism(self):
     stream_1, stream_2 = expr_eval.eval(
         (

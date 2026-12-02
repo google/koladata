@@ -514,6 +514,8 @@ def reduce_stack(
 @optools.as_lambda_operator(
     'kd.streams.while_',
     qtype_constraints=[
+        qtype_utils.expect_data_slice(P.condition_fn),
+        qtype_utils.expect_data_slice(P.body_fn),
         qtype_utils.expect_executor_or_unspecified(P.executor),
     ],
 )
@@ -586,6 +588,9 @@ def while_(
 @optools.as_lambda_operator(
     'kd.streams.foreach',
     qtype_constraints=[
+        qtype_utils.expect_data_slice(P.body_fn),
+        qtype_utils.expect_data_slice_or_unspecified(P.finalize_fn),
+        qtype_utils.expect_data_slice_or_unspecified(P.condition_fn),
         qtype_utils.expect_executor_or_unspecified(P.executor),
     ],
 )

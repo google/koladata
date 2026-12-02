@@ -945,6 +945,35 @@ StreamReduceStackOperatorFamily::DoGetOperator(
 
 namespace {
 
+// Creates a functor that calls the functor in `fn_slot` with the compilation
+// cache and annotates errors with `fn_name`.
+StreamForFunctor MakeStreamLoopFunctor(arolla::TypedSlot fn_slot,
+                                       arolla::FramePtr frame,
+                                       std::string fn_name) {
+  return [fn = arolla::TypedValue::FromSlot(fn_slot, frame),
+          fn_name = std::move(fn_name)](
+             absl::Span<const arolla::TypedRef> args,
+             absl::Span<const std::string> kwnames)
+             -> absl::StatusOr<arolla::TypedValue> {
+    ASSIGN_OR_RETURN(
+        auto result,
+        CallBoundFunctorWithCompilationCache(fn.AsRef(), args, kwnames),
+        _ << "error occurred while calling `" << fn_name << "`");
+    return result;
+  };
+}
+
+// Same as `MakeStreamLoopFunctor`, but returns nullptr if `fn_slot` is
+// unspecified.
+StreamForFunctor MakeOptionalStreamLoopFunctor(arolla::TypedSlot fn_slot,
+                                               arolla::FramePtr frame,
+                                               std::string fn_name) {
+  if (fn_slot.GetType() == arolla::GetUnspecifiedQType()) {
+    return nullptr;
+  }
+  return MakeStreamLoopFunctor(fn_slot, frame, std::move(fn_name));
+}
+
 class StreamWhileReturnsOp final : public arolla::QExprOperator {
  public:
   using QExprOperator::QExprOperator;
@@ -955,38 +984,21 @@ class StreamWhileReturnsOp final : public arolla::QExprOperator {
     return MakeBoundOperator<~KodaOperatorWrapperFlags::kWrapError>(
         "koda_internal.parallel.stream_while_returns",
         [executor_slot = input_slots[0].UnsafeToSlot<ExecutorPtr>(),
-         condition_fn_slot = input_slots[1].UnsafeToSlot<DataSlice>(),
-         body_fn_slot = input_slots[2].UnsafeToSlot<DataSlice>(),
+         condition_fn_slot = input_slots[1],
+         body_fn_slot = input_slots[2],
          returns_slot = input_slots[3], state_slot = input_slots[4],
          output_slot = output_slot.UnsafeToSlot<StreamPtr>()](
             arolla::EvaluationContext* /*ctx*/,
             arolla::FramePtr frame) -> absl::Status {
-          auto condition_fn = [condition_ds = frame.Get(condition_fn_slot)](
-                                  absl::Span<const arolla::TypedRef> args,
-                                  absl::Span<const std::string> kwnames)
-              -> absl::StatusOr<arolla::TypedValue> {
-            ASSIGN_OR_RETURN(
-                auto result,
-                CallFunctorWithCompilationCache(condition_ds, args, kwnames),
-                _ << "error occurred while calling `condition_fn`");
-            return result;
-          };
-          auto body_fn = [body_ds = frame.Get(body_fn_slot)](
-                             absl::Span<const arolla::TypedRef> args,
-                             absl::Span<const std::string> kwnames)
-              -> absl::StatusOr<arolla::TypedValue> {
-            ASSIGN_OR_RETURN(
-                auto result,
-                CallFunctorWithCompilationCache(body_ds, args, kwnames),
-                _ << "error occurred while calling `body_fn`");
-            return result;
-          };
-          ASSIGN_OR_RETURN(auto stream,
-                           functor::parallel::StreamWhileReturns(
-                               frame.Get(executor_slot),
-                               std::move(condition_fn), std::move(body_fn),
-                               arolla::TypedRef::FromSlot(returns_slot, frame),
-                               arolla::TypedRef::FromSlot(state_slot, frame)));
+          ASSIGN_OR_RETURN(
+              auto stream,
+              functor::parallel::StreamWhileReturns(
+                  frame.Get(executor_slot),
+                  MakeStreamLoopFunctor(condition_fn_slot, frame,
+                                        "condition_fn"),
+                  MakeStreamLoopFunctor(body_fn_slot, frame, "body_fn"),
+                  arolla::TypedRef::FromSlot(returns_slot, frame),
+                  arolla::TypedRef::FromSlot(state_slot, frame)));
           frame.Set(output_slot, std::move(stream));
           return absl::OkStatus();
         });
@@ -997,8 +1009,8 @@ class StreamWhileReturnsOp final : public arolla::QExprOperator {
 
 // _stream_while_returns(
 //     executor: EXECUTOR,
-//     condition_fn: DATA_SLICE,
-//     body_fn: DATA_SLICE,
+//     condition_fn: DATA_SLICE | BOUND_FUNCTOR,
+//     body_fn: DATA_SLICE | BOUND_FUNCTOR,
 //     returns: T,
 //     state: NAMEDTUPLE,
 //     NON_DETERMINISTIC
@@ -1016,10 +1028,10 @@ StreamWhileReturnsOperatorFamily::DoGetOperator(
   if (input_types[0] != arolla::GetQType<ExecutorPtr>()) {
     return absl::InvalidArgumentError("1st argument must be an executor");
   }
-  if (input_types[1] != arolla::GetQType<DataSlice>()) {
+  if (!IsFunctorOrBoundFunctorQType(input_types[1])) {
     return absl::InvalidArgumentError("2nd argument must be a functor");
   }
-  if (input_types[2] != arolla::GetQType<DataSlice>()) {
+  if (!IsFunctorOrBoundFunctorQType(input_types[2])) {
     return absl::InvalidArgumentError("3rd argument must be a functor");
   }
   if (!arolla::IsNamedTupleQType(input_types[4])) {
@@ -1046,38 +1058,21 @@ class StreamWhileYieldsOp final : public arolla::QExprOperator {
     return MakeBoundOperator<~KodaOperatorWrapperFlags::kWrapError>(
         "koda_internal.parallel.stream_while_yields",
         [executor_slot = input_slots[0].UnsafeToSlot<ExecutorPtr>(),
-         condition_fn_slot = input_slots[1].UnsafeToSlot<DataSlice>(),
-         body_fn_slot = input_slots[2].UnsafeToSlot<DataSlice>(),
+         condition_fn_slot = input_slots[1],
+         body_fn_slot = input_slots[2],
          yields_param_name_slot = input_slots[3].UnsafeToSlot<arolla::Text>(),
          yields_slot = input_slots[4], state_slot = input_slots[5],
          output_slot = output_slot.UnsafeToSlot<StreamPtr>()](
             arolla::EvaluationContext* /*ctx*/,
             arolla::FramePtr frame) -> absl::Status {
-          auto condition_fn = [condition_ds = frame.Get(condition_fn_slot)](
-                                  absl::Span<const arolla::TypedRef> args,
-                                  absl::Span<const std::string> kwnames)
-              -> absl::StatusOr<arolla::TypedValue> {
-            ASSIGN_OR_RETURN(
-                auto result,
-                CallFunctorWithCompilationCache(condition_ds, args, kwnames),
-                _ << "error occurred while calling `condition_fn`");
-            return result;
-          };
-          auto body_fn = [body_ds = frame.Get(body_fn_slot)](
-                             absl::Span<const arolla::TypedRef> args,
-                             absl::Span<const std::string> kwnames)
-              -> absl::StatusOr<arolla::TypedValue> {
-            ASSIGN_OR_RETURN(
-                auto result,
-                CallFunctorWithCompilationCache(body_ds, args, kwnames),
-                _ << "error occurred while calling `body_fn`");
-            return result;
-          };
           ASSIGN_OR_RETURN(
               auto stream,
               functor::parallel::StreamWhileYields(
-                  frame.Get(executor_slot), std::move(condition_fn),
-                  std::move(body_fn), frame.Get(yields_param_name_slot),
+                  frame.Get(executor_slot),
+                  MakeStreamLoopFunctor(condition_fn_slot, frame,
+                                        "condition_fn"),
+                  MakeStreamLoopFunctor(body_fn_slot, frame, "body_fn"),
+                  frame.Get(yields_param_name_slot),
                   arolla::TypedRef::FromSlot(yields_slot, frame),
                   arolla::TypedRef::FromSlot(state_slot, frame)));
           frame.Set(output_slot, std::move(stream));
@@ -1090,8 +1085,8 @@ class StreamWhileYieldsOp final : public arolla::QExprOperator {
 
 // _stream_while_yields(
 //     executor: EXECUTOR,
-//     condition_fn: DATA_SLICE,
-//     body_fn: DATA_SLICE,
+//     condition_fn: DATA_SLICE | BOUND_FUNCTOR,
+//     body_fn: DATA_SLICE | BOUND_FUNCTOR,
 //     yields_param_name: STRING,
 //     yields: T,
 //     state: NAMEDTUPLE,
@@ -1110,10 +1105,10 @@ StreamWhileYieldsOperatorFamily::DoGetOperator(
   if (input_types[0] != arolla::GetQType<ExecutorPtr>()) {
     return absl::InvalidArgumentError("1st argument must be an executor");
   }
-  if (input_types[1] != arolla::GetQType<DataSlice>()) {
+  if (!IsFunctorOrBoundFunctorQType(input_types[1])) {
     return absl::InvalidArgumentError("2nd argument must be a functor");
   }
-  if (input_types[2] != arolla::GetQType<DataSlice>()) {
+  if (!IsFunctorOrBoundFunctorQType(input_types[2])) {
     return absl::InvalidArgumentError("3rd argument must be a functor");
   }
   if (input_types[3] != arolla::GetQType<arolla::Text>()) {
@@ -1132,32 +1127,6 @@ StreamWhileYieldsOperatorFamily::DoGetOperator(
 
 namespace {
 
-// Creates a functor that calls `fn` with the compilation cache and annotates
-// errors with `fn_name`.
-StreamForFunctor MakeStreamForFunctor(DataSlice fn, std::string fn_name) {
-  return [fn = std::move(fn), fn_name = std::move(fn_name)](
-             absl::Span<const arolla::TypedRef> args,
-             absl::Span<const std::string> kwnames)
-             -> absl::StatusOr<arolla::TypedValue> {
-    ASSIGN_OR_RETURN(auto result,
-                     CallFunctorWithCompilationCache(fn, args, kwnames),
-                     _ << "error occurred while calling `" << fn_name << "`");
-    return result;
-  };
-}
-
-// Same as `MakeStreamForFunctor`, but returns nullptr if `fn_slot` is
-// unspecified.
-StreamForFunctor MakeOptionalStreamForFunctor(arolla::TypedSlot fn_slot,
-                                              arolla::FramePtr frame,
-                                              std::string fn_name) {
-  if (fn_slot.GetType() != arolla::GetQType<DataSlice>()) {
-    return nullptr;
-  }
-  return MakeStreamForFunctor(frame.Get(fn_slot.UnsafeToSlot<DataSlice>()),
-                              std::move(fn_name));
-}
-
 class StreamForReturnsOp final : public arolla::QExprOperator {
  public:
   using QExprOperator::QExprOperator;
@@ -1169,7 +1138,7 @@ class StreamForReturnsOp final : public arolla::QExprOperator {
         "koda_internal.parallel.stream_for_returns",
         [executor_slot = input_slots[0].UnsafeToSlot<ExecutorPtr>(),
          input_stream_slot = input_slots[1].UnsafeToSlot<StreamPtr>(),
-         body_fn_slot = input_slots[2].UnsafeToSlot<DataSlice>(),
+         body_fn_slot = input_slots[2],
          finalize_fn_slot = input_slots[3], condition_fn_slot = input_slots[4],
          returns_slot = input_slots[5], state_slot = input_slots[6],
          output_slot = output_slot.UnsafeToSlot<StreamPtr>()](
@@ -1179,11 +1148,11 @@ class StreamForReturnsOp final : public arolla::QExprOperator {
               auto stream,
               StreamForReturns(
                   frame.Get(executor_slot), frame.Get(input_stream_slot),
-                  MakeStreamForFunctor(frame.Get(body_fn_slot), "body_fn"),
-                  MakeOptionalStreamForFunctor(finalize_fn_slot, frame,
-                                               "finalize_fn"),
-                  MakeOptionalStreamForFunctor(condition_fn_slot, frame,
-                                               "condition_fn"),
+                  MakeStreamLoopFunctor(body_fn_slot, frame, "body_fn"),
+                  MakeOptionalStreamLoopFunctor(finalize_fn_slot, frame,
+                                                "finalize_fn"),
+                  MakeOptionalStreamLoopFunctor(condition_fn_slot, frame,
+                                                "condition_fn"),
                   arolla::TypedRef::FromSlot(returns_slot, frame),
                   arolla::TypedRef::FromSlot(state_slot, frame)));
           frame.Set(output_slot, std::move(stream));
@@ -1197,9 +1166,9 @@ class StreamForReturnsOp final : public arolla::QExprOperator {
 // _stream_for_returns(
 //     executor: EXECUTOR,
 //     stream: STREAM[S],
-//     body_fn: DATA_SLICE,
-//     finalize_fn: DATA_SLICE | UNSPECIFIED,
-//     condition_fn: DATA_SLICE | UNSPECIFIED,
+//     body_fn: DATA_SLICE | BOUND_FUNCTOR,
+//     finalize_fn: DATA_SLICE | BOUND_FUNCTOR | UNSPECIFIED,
+//     condition_fn: DATA_SLICE | BOUND_FUNCTOR | UNSPECIFIED,
 //     initial_returns: T,
 //     initial_state: NAMEDTUPLE,
 //     NON_DETERMINISTIC
@@ -1220,15 +1189,15 @@ StreamForReturnsOperatorFamily::DoGetOperator(
   if (!IsStreamQType(input_types[1])) {
     return absl::InvalidArgumentError("2nd argument must be a stream");
   }
-  if (input_types[2] != arolla::GetQType<DataSlice>()) {
+  if (!IsFunctorOrBoundFunctorQType(input_types[2])) {
     return absl::InvalidArgumentError("3rd argument must be a functor");
   }
-  if (input_types[3] != arolla::GetQType<DataSlice>() &&
+  if (!IsFunctorOrBoundFunctorQType(input_types[3]) &&
       input_types[3] != arolla::GetUnspecifiedQType()) {
     return absl::InvalidArgumentError(
         "4th argument must be a functor or unspecified");
   }
-  if (input_types[4] != arolla::GetQType<DataSlice>() &&
+  if (!IsFunctorOrBoundFunctorQType(input_types[4]) &&
       input_types[4] != arolla::GetUnspecifiedQType()) {
     return absl::InvalidArgumentError(
         "5th argument must be a functor or unspecified");
@@ -1257,7 +1226,7 @@ class StreamForYieldsOp final : public arolla::QExprOperator {
         "koda_internal.parallel.stream_for_yields",
         [executor_slot = input_slots[0].UnsafeToSlot<ExecutorPtr>(),
          input_stream_slot = input_slots[1].UnsafeToSlot<StreamPtr>(),
-         body_fn_slot = input_slots[2].UnsafeToSlot<DataSlice>(),
+         body_fn_slot = input_slots[2],
          finalize_fn_slot = input_slots[3], condition_fn_slot = input_slots[4],
          yields_param_name_slot = input_slots[5].UnsafeToSlot<arolla::Text>(),
          yields_slot = input_slots[6], state_slot = input_slots[7],
@@ -1268,11 +1237,11 @@ class StreamForYieldsOp final : public arolla::QExprOperator {
               auto stream,
               StreamForYields(
                   frame.Get(executor_slot), frame.Get(input_stream_slot),
-                  MakeStreamForFunctor(frame.Get(body_fn_slot), "body_fn"),
-                  MakeOptionalStreamForFunctor(finalize_fn_slot, frame,
-                                               "finalize_fn"),
-                  MakeOptionalStreamForFunctor(condition_fn_slot, frame,
-                                               "condition_fn"),
+                  MakeStreamLoopFunctor(body_fn_slot, frame, "body_fn"),
+                  MakeOptionalStreamLoopFunctor(finalize_fn_slot, frame,
+                                                "finalize_fn"),
+                  MakeOptionalStreamLoopFunctor(condition_fn_slot, frame,
+                                                "condition_fn"),
                   frame.Get(yields_param_name_slot).view(),
                   arolla::TypedRef::FromSlot(yields_slot, frame),
                   arolla::TypedRef::FromSlot(state_slot, frame)));
@@ -1287,9 +1256,9 @@ class StreamForYieldsOp final : public arolla::QExprOperator {
 // _stream_for_yields(
 //     executor: EXECUTOR,
 //     stream: STREAM[S],
-//     body_fn: DATA_SLICE,
-//     finalize_fn: DATA_SLICE | UNSPECIFIED,
-//     condition_fn: DATA_SLICE | UNSPECIFIED,
+//     body_fn: DATA_SLICE | BOUND_FUNCTOR,
+//     finalize_fn: DATA_SLICE | BOUND_FUNCTOR | UNSPECIFIED,
+//     condition_fn: DATA_SLICE | BOUND_FUNCTOR | UNSPECIFIED,
 //     yields_param_name: STRING,
 //     initial_yields: T,
 //     initial_state: NAMEDTUPLE,
@@ -1311,15 +1280,15 @@ StreamForYieldsOperatorFamily::DoGetOperator(
   if (!IsStreamQType(input_types[1])) {
     return absl::InvalidArgumentError("2nd argument must be a stream");
   }
-  if (input_types[2] != arolla::GetQType<DataSlice>()) {
+  if (!IsFunctorOrBoundFunctorQType(input_types[2])) {
     return absl::InvalidArgumentError("3rd argument must be a functor");
   }
-  if (input_types[3] != arolla::GetQType<DataSlice>() &&
+  if (!IsFunctorOrBoundFunctorQType(input_types[3]) &&
       input_types[3] != arolla::GetUnspecifiedQType()) {
     return absl::InvalidArgumentError(
         "4th argument must be a functor or unspecified");
   }
-  if (input_types[4] != arolla::GetQType<DataSlice>() &&
+  if (!IsFunctorOrBoundFunctorQType(input_types[4]) &&
       input_types[4] != arolla::GetUnspecifiedQType()) {
     return absl::InvalidArgumentError(
         "5th argument must be a functor or unspecified");
