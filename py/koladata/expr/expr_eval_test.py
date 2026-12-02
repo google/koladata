@@ -287,6 +287,26 @@ If it is not a typo, perhaps ignore the schema when getting the attribute. For e
     testing.assert_equal_by_fingerprint(frozen_db, result)
     self.assertFalse(result.is_mutable())
 
+  def test_get_compilation_cache_stats(self):
+    arolla.abc.clear_caches()
+    before = expr_eval.get_compilation_cache_stats()
+    self.assertIsInstance(before, expr_eval.CompilationCacheStats)
+    self.assertEqual(before.size, 0)
+    self.assertGreater(before.capacity, 0)
+
+    expr = I.x + I.y
+    testing.assert_equal(expr_eval.eval(expr, x=1, y=2), ds(3))
+    after_first = expr_eval.get_compilation_cache_stats()
+    self.assertEqual(after_first.misses, before.misses + 1)
+    self.assertEqual(after_first.hits, before.hits)
+    self.assertEqual(after_first.size, 1)
+
+    testing.assert_equal(expr_eval.eval(expr, x=10, y=20), ds(30))
+    after_second = expr_eval.get_compilation_cache_stats()
+    self.assertEqual(after_second.misses, after_first.misses)
+    self.assertEqual(after_second.hits, after_first.hits + 1)
+    self.assertEqual(after_second.size, 1)
+
 
 if __name__ == '__main__':
   absltest.main()

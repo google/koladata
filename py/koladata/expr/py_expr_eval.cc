@@ -150,6 +150,23 @@ PyObject* PyClearCompilationCache(PyObject* /*self*/, PyObject* /*py_args*/) {
   Py_RETURN_NONE;
 }
 
+PyObject* absl_nullable PyGetCompilationCacheStats(PyObject* /*self*/,
+                                                   PyObject* /*py_args*/) {
+  DCheckPyGIL();
+  koladata::expr::CompilationCacheStats stats;
+  {
+    ReleasePyGIL guard;
+    stats = koladata::expr::GetCompilationCacheStats();
+  }
+  // NOLINTBEGIN(google-runtime-int)
+  return Py_BuildValue("{s:L,s:L,s:L,s:L}", "hits",
+                       static_cast<long long>(stats.hits), "misses",
+                       static_cast<long long>(stats.misses), "size",
+                       static_cast<long long>(stats.size), "capacity",
+                       static_cast<long long>(stats.capacity));
+  // NOLINTEND(google-runtime-int)
+}
+
 PyObject* absl_nullable PyEvalOp(PyObject* /*self*/, PyObject** py_args,
                                  Py_ssize_t nargs, PyObject* py_kwnames) {
   DCheckPyGIL();

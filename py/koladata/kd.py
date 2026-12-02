@@ -316,6 +316,8 @@ expr.get_input_names = _introspection.get_input_names
 expr.is_input = _introspection.is_input
 expr.is_variable = _introspection.is_variable
 expr.is_literal = _introspection.is_literal
+expr.CompilationCacheStats = _expr_eval.CompilationCacheStats
+expr.get_compilation_cache_stats = _expr_eval.get_compilation_cache_stats
 
 
 ### Koda constants.

@@ -248,5 +248,33 @@ TEST(OpEvalTest, ErrorPropagation) {
                           Not(PayloadIs<VerboseRuntimeError>())))));
 }
 
+TEST(ExprEvalTest, CompilationCacheStats) {
+  ClearCompilationCache();
+  CompilationCacheStats before = GetCompilationCacheStats();
+  EXPECT_EQ(before.size, 0);
+  EXPECT_GT(before.capacity, 0);
+
+  ASSERT_OK_AND_ASSIGN(
+      auto expr,
+      CallOp("koda_internal.input", {Literal(Text("I")), Literal(Text("x"))}));
+  auto x1 = arolla::TypedValue::FromValue(1);
+  auto x2 = arolla::TypedValue::FromValue(2);
+
+  ASSERT_OK(EvalExprWithCompilationCache(expr, {{"x", x1.AsRef()}}, {}));
+  CompilationCacheStats after_first = GetCompilationCacheStats();
+  EXPECT_EQ(after_first.misses, before.misses + 1);
+  EXPECT_EQ(after_first.hits, before.hits);
+  EXPECT_EQ(after_first.size, 1);
+
+  ASSERT_OK(EvalExprWithCompilationCache(expr, {{"x", x2.AsRef()}}, {}));
+  CompilationCacheStats after_second = GetCompilationCacheStats();
+  EXPECT_EQ(after_second.misses, after_first.misses);
+  EXPECT_EQ(after_second.hits, after_first.hits + 1);
+  EXPECT_EQ(after_second.size, 1);
+
+  ClearCompilationCache();
+  EXPECT_EQ(GetCompilationCacheStats().size, 0);
+}
+
 }  // namespace
 }  // namespace koladata::expr

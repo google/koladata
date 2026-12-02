@@ -205,10 +205,12 @@ class CompilationCache {
       ABSL_LOCKS_EXCLUDED(mutex_) {
     absl::MutexLock lock(mutex_);
     if (auto* res = cache_.LookupOrNull(fingerprint)) {
+      ++hits_;
       // This copies std::function, which is fine since it is more or less a
       // shared_ptr.
       return *res;
     }
+    ++misses_;
     return {};
   }
 
@@ -223,6 +225,16 @@ class CompilationCache {
     cache_.Clear();
   }
 
+  CompilationCacheStats Stats() const ABSL_LOCKS_EXCLUDED(mutex_) {
+    absl::MutexLock lock(mutex_);
+    return {
+        .hits = hits_,
+        .misses = misses_,
+        .size = static_cast<int64_t>(cache_.size()),
+        .capacity = static_cast<int64_t>(cache_.capacity()),
+    };
+  }
+
   static CompilationCache& Instance() {
     static absl::NoDestructor<CompilationCache> instance;
     return *instance;
@@ -233,7 +245,9 @@ class CompilationCache {
   friend class absl::NoDestructor<CompilationCache>;
 
   Impl cache_ ABSL_GUARDED_BY(mutex_);
-  absl::Mutex mutex_;
+  int64_t hits_ ABSL_GUARDED_BY(mutex_) = 0;
+  int64_t misses_ ABSL_GUARDED_BY(mutex_) = 0;
+  mutable absl::Mutex mutex_;
 };
 
 absl::StatusOr<CompiledExpr> Compile(
@@ -438,6 +452,10 @@ absl::StatusOr<std::vector<std::string>> GetExprInputs(
 void ClearCompilationCache() {
   ExprTransformationCache::Instance().Clear();
   CompilationCache::Instance().Clear();
+}
+
+CompilationCacheStats GetCompilationCacheStats() {
+  return CompilationCache::Instance().Stats();
 }
 
 }  // namespace koladata::expr

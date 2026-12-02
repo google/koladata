@@ -14,6 +14,7 @@
 
 """Eval utility that handles Arolla expressions with Koda primitives."""
 
+import dataclasses
 from typing import Any
 
 from arolla import arolla
@@ -89,6 +90,23 @@ def eval_(
 eval = eval_  # pylint: disable=redefined-builtin
 
 eval_op = _py_expr_eval_py_ext.eval_op
+
+
+@dataclasses.dataclass(frozen=True)
+class CompilationCacheStats:
+  """Statistics for Koda's expression compilation cache."""
+
+  hits: int
+  misses: int
+  size: int
+  capacity: int
+
+
+def get_compilation_cache_stats() -> CompilationCacheStats:
+  """Returns statistics for Koda's expression compilation cache."""
+  return CompilationCacheStats(
+      **_py_expr_eval_py_ext.get_compilation_cache_stats()
+  )
 
 
 # Subscribe the compilation cache for arolla cleanups.

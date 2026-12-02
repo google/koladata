@@ -6,12 +6,24 @@
 </code></pre>
 
 
+Subcategory | Description
+----------- | ------------
+[CompilationCacheStats](expr/compilation_cache_stats.md) | Statistics for Koda&#39;s expression compilation cache.
 
 
+
+
+### `kd.expr.CompilationCacheStats(hits: int, misses: int, size: int, capacity: int)` {#kd.expr.CompilationCacheStats}
+
+<pre class="no-copy"><code class="lang-text no-auto-prettify">Statistics for Koda&#39;s expression compilation cache.</code></pre>
 
 ### `kd.expr.as_expr(arg: Any) -> Expr` {#kd.expr.as_expr}
 
 <pre class="no-copy"><code class="lang-text no-auto-prettify">Converts Python values into Exprs.</code></pre>
+
+### `kd.expr.get_compilation_cache_stats() -> CompilationCacheStats` {#kd.expr.get_compilation_cache_stats}
+
+<pre class="no-copy"><code class="lang-text no-auto-prettify">Returns statistics for Koda&#39;s expression compilation cache.</code></pre>
 
 ### `kd.expr.get_input_names(expr: Expr, container: InputContainer = InputContainer('I')) -> list[str]` {#kd.expr.get_input_names}
 

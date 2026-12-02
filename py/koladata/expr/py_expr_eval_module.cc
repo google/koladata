@@ -35,6 +35,11 @@ PyMethodDef kPyExprEvalModule_methods[] = {
      "clear_compilation_cache()\n"
      "--\n\n"
      "Clears Koda specific eval caches."},
+    {"get_compilation_cache_stats", PyGetCompilationCacheStats, METH_NOARGS,
+     "get_compilation_cache_stats()\n"
+     "--\n\n"
+     "Returns a dict with keys 'hits', 'misses', 'size', and 'capacity' for\n"
+     "the Koda compilation cache."},
     {"unspecified_self_input", (PyCFunction)PyUnspecifiedSelfInput, METH_NOARGS,
      "Returns the constant representing the unspecified self input."},
     {"eval_op", (PyCFunction)PyEvalOp, METH_FASTCALL | METH_KEYWORDS,

@@ -15,6 +15,7 @@
 #ifndef KOLADATA_EXPR_EXPR_EVAL_H_
 #define KOLADATA_EXPR_EXPR_EVAL_H_
 
+#include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
@@ -59,6 +60,17 @@ absl::StatusOr<std::vector<std::string>> GetExprInputs(
 
 // Clears the expr transformation and compilation caches.
 void ClearCompilationCache();
+
+// Counters and capacity info for Koda's expression/operator compilation cache.
+struct CompilationCacheStats {
+  int64_t hits = 0;
+  int64_t misses = 0;
+  int64_t size = 0;
+  int64_t capacity = 0;
+};
+
+// Returns cumulative hit/miss counters for the compilation cache.
+CompilationCacheStats GetCompilationCacheStats();
 
 }  // namespace koladata::expr
 

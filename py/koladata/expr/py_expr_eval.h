@@ -49,6 +49,10 @@ PyObject* PyUnspecifiedSelfInput(PyObject* /*self*/, PyObject* /*py_args*/);
 // Clears the Koda-specific compilation cache.
 PyObject* PyClearCompilationCache(PyObject* /*self*/, PyObject* /*py_args*/);
 
+// Returns cumulative hit/miss counters for the Koda compilation cache.
+PyObject* absl_nullable PyGetCompilationCacheStats(PyObject* /*self*/,
+                                                   PyObject* /*py_args*/);
+
 // Returns an Expr containing a new non-deterministic token.
 PyObject* NewNonDeterministicToken(PyObject* /*self*/, PyObject* /*py_args*/);
 
