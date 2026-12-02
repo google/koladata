@@ -1682,5 +1682,146 @@ TYPED_TEST(DataBagAllocatorTest, MergeModifiedSiblingForks_Modified) {
   EXPECT_THAT(fork1->GetAttr(new_obj_f2, "val"), IsOkAndHolds(DataItem(222)));
 }
 
+TEST(DataBagTest, MergeRepeatedSparseBigAlloc) {
+  constexpr int64_t kNumObjects = 64;
+  AllocationId alloc = Allocate(kNumObjects);
+  auto dst = DataBagImpl::CreateEmptyDatabag();
+
+  // Merge single-item sparse bags from the same big allocation one by one.
+  for (int64_t i = 0; i < kNumObjects; ++i) {
+    auto src = DataBagImpl::CreateEmptyDatabag();
+    ASSERT_OK(src->SetAttr(DataItem(alloc.ObjectByOffset(i)), "a",
+                           DataItem(static_cast<int32_t>(i))));
+    ASSERT_OK(dst->MergeInplace(*src));
+  }
+
+  for (int64_t i = 0; i < kNumObjects; ++i) {
+    EXPECT_THAT(dst->GetAttr(DataItem(alloc.ObjectByOffset(i)), "a"),
+                IsOkAndHolds(DataItem(static_cast<int32_t>(i))));
+  }
+
+  // Subsequent merge with a conflicting entry respects MergeOptions.
+  auto conflict_bag = DataBagImpl::CreateEmptyDatabag();
+  ASSERT_OK(conflict_bag->SetAttr(DataItem(alloc.ObjectByOffset(5)), "a",
+                                  DataItem(999)));
+  EXPECT_THAT(dst->MergeInplace(*conflict_bag),
+              AllOf(StatusIs(absl::StatusCode::kFailedPrecondition,
+                             HasSubstr("conflict")),
+                    PayloadIs<internal::DataBagMergeConflictError>()));
+  ASSERT_OK(dst->MergeInplace(
+      *conflict_bag,
+      MergeOptions{.data_conflict_policy = MergeOptions::kKeepOriginal}));
+  EXPECT_THAT(dst->GetAttr(DataItem(alloc.ObjectByOffset(5)), "a"),
+              IsOkAndHolds(DataItem(5)));
+  ASSERT_OK(dst->MergeInplace(
+      *conflict_bag,
+      MergeOptions{.data_conflict_policy = MergeOptions::kOverwrite}));
+  EXPECT_THAT(dst->GetAttr(DataItem(alloc.ObjectByOffset(5)), "a"),
+              IsOkAndHolds(DataItem(999)));
+}
+
+TEST(DataBagTest, MergeSparseBigAllocIntoModifiedForkChain) {
+  constexpr int64_t kAllocSize = 1024;
+  AllocationId alloc = Allocate(kAllocSize);
+  auto obj = [&](int64_t i) { return DataItem(alloc.ObjectByOffset(i)); };
+
+  auto grandparent = DataBagImpl::CreateEmptyDatabag();
+  ASSERT_OK(grandparent->SetAttr(obj(0), "a", DataItem(1)));
+  ASSERT_OK(grandparent->SetAttr(obj(1), "a", DataItem(2)));
+  ASSERT_OK(grandparent->SetAttr(obj(2), "a", DataItem(3)));
+  ASSERT_OK(grandparent->SetAttr(obj(3), "a", DataItem(4)));
+
+  auto parent = grandparent->PartiallyPersistentFork();
+  ASSERT_OK(parent->SetAttr(obj(1), "a", DataItem(20)));
+  // Explicitly remove obj(2) in parent.
+  ASSERT_OK(parent->SetAttr(obj(2), "a", DataItem()));
+
+  // Fork and modify so `fork` has both mutable_sparse_source != nullptr and
+  // lookup_parent == true.
+  auto fork = parent->PartiallyPersistentFork();
+  ASSERT_OK(fork->SetAttr(obj(0), "a", DataItem()));  // Remove obj(0).
+  ASSERT_OK(fork->SetAttr(obj(3), "a", DataItem(40)));
+
+  auto other1 = DataBagImpl::CreateEmptyDatabag();
+  ASSERT_OK(other1->SetAttr(obj(4), "a", DataItem(50)));
+  ASSERT_OK(fork->MergeInplace(*other1));
+
+  // Second merge hits the in-place fast path (lookup_parent == false).
+  auto other2 = DataBagImpl::CreateEmptyDatabag();
+  ASSERT_OK(other2->SetAttr(obj(5), "a", DataItem(60)));
+  ASSERT_OK(fork->MergeInplace(*other2));
+
+  EXPECT_THAT(fork->GetAttr(obj(0), "a"), IsOkAndHolds(DataItem()));
+  EXPECT_THAT(fork->GetAttr(obj(1), "a"), IsOkAndHolds(DataItem(20)));
+  EXPECT_THAT(fork->GetAttr(obj(2), "a"), IsOkAndHolds(DataItem()));
+  EXPECT_THAT(fork->GetAttr(obj(3), "a"), IsOkAndHolds(DataItem(40)));
+  EXPECT_THAT(fork->GetAttr(obj(4), "a"), IsOkAndHolds(DataItem(50)));
+  EXPECT_THAT(fork->GetAttr(obj(5), "a"), IsOkAndHolds(DataItem(60)));
+
+  // Conflict against a value inherited from parent is detected.
+  auto conflict = DataBagImpl::CreateEmptyDatabag();
+  ASSERT_OK(conflict->SetAttr(obj(1), "a", DataItem(999)));
+  EXPECT_THAT(fork->MergeInplace(*conflict),
+              AllOf(StatusIs(absl::StatusCode::kFailedPrecondition,
+                             HasSubstr("conflict")),
+                    PayloadIs<internal::DataBagMergeConflictError>()));
+
+  // Parent and grandparent must remain unaffected.
+  EXPECT_THAT(parent->GetAttr(obj(0), "a"), IsOkAndHolds(DataItem(1)));
+  EXPECT_THAT(parent->GetAttr(obj(1), "a"), IsOkAndHolds(DataItem(20)));
+  EXPECT_THAT(parent->GetAttr(obj(2), "a"), IsOkAndHolds(DataItem()));
+  EXPECT_THAT(parent->GetAttr(obj(3), "a"), IsOkAndHolds(DataItem(4)));
+  EXPECT_THAT(parent->GetAttr(obj(4), "a"), IsOkAndHolds(DataItem()));
+  EXPECT_THAT(parent->GetAttr(obj(5), "a"), IsOkAndHolds(DataItem()));
+
+  EXPECT_THAT(grandparent->GetAttr(obj(1), "a"), IsOkAndHolds(DataItem(2)));
+  EXPECT_THAT(grandparent->GetAttr(obj(2), "a"), IsOkAndHolds(DataItem(3)));
+}
+
+TEST(DataBagTest, MergeSparseBigAllocIntoUnmodifiedForkAndOverwritingUpdate) {
+  constexpr int64_t kAllocSize = 1024;
+  AllocationId alloc = Allocate(kAllocSize);
+  auto obj = [&](int64_t i) { return DataItem(alloc.ObjectByOffset(i)); };
+
+  auto parent = DataBagImpl::CreateEmptyDatabag();
+  ASSERT_OK(parent->SetAttr(obj(0), "a", DataItem(1)));
+  ASSERT_OK(parent->SetAttr(obj(1), "a", DataItem(2)));
+
+  // Unmodified fork: mutable_sparse_source == nullptr, lookup_parent == true.
+  auto fork = parent->PartiallyPersistentFork();
+  auto other1 = DataBagImpl::CreateEmptyDatabag();
+  ASSERT_OK(other1->SetAttr(obj(2), "a", DataItem(3)));
+  auto other2 = DataBagImpl::CreateEmptyDatabag();
+  ASSERT_OK(other2->SetAttr(obj(3), "a", DataItem(4)));
+
+  ASSERT_OK(fork->MergeInplace(*other1));
+  ASSERT_OK(fork->MergeInplace(*other2));
+
+  EXPECT_THAT(fork->GetAttr(obj(0), "a"), IsOkAndHolds(DataItem(1)));
+  EXPECT_THAT(fork->GetAttr(obj(1), "a"), IsOkAndHolds(DataItem(2)));
+  EXPECT_THAT(fork->GetAttr(obj(2), "a"), IsOkAndHolds(DataItem(3)));
+  EXPECT_THAT(fork->GetAttr(obj(3), "a"), IsOkAndHolds(DataItem(4)));
+
+  // Overwriting merge update (exercises AddBigAllocOverwritingUpdate).
+  auto pristine_fork = parent->PartiallyPersistentFork();
+  auto override_bag = DataBagImpl::CreateEmptyDatabag();
+  ASSERT_OK(override_bag->SetAttr(obj(1), "a", DataItem(20)));
+  ASSERT_OK(override_bag->SetAttr(obj(4), "a", DataItem(50)));
+  ASSERT_OK_AND_ASSIGN(
+      auto update, pristine_fork->CreateOverwritingMergeUpdate(*override_bag));
+  ASSERT_OK(pristine_fork->MergeInplace(
+      *update, MergeOptions{.data_conflict_policy = MergeOptions::kOverwrite}));
+
+  EXPECT_THAT(pristine_fork->GetAttr(obj(0), "a"), IsOkAndHolds(DataItem(1)));
+  EXPECT_THAT(pristine_fork->GetAttr(obj(1), "a"), IsOkAndHolds(DataItem(20)));
+  EXPECT_THAT(pristine_fork->GetAttr(obj(4), "a"), IsOkAndHolds(DataItem(50)));
+
+  // Parent remains untouched.
+  EXPECT_THAT(parent->GetAttr(obj(0), "a"), IsOkAndHolds(DataItem(1)));
+  EXPECT_THAT(parent->GetAttr(obj(1), "a"), IsOkAndHolds(DataItem(2)));
+  EXPECT_THAT(parent->GetAttr(obj(2), "a"), IsOkAndHolds(DataItem()));
+  EXPECT_THAT(parent->GetAttr(obj(4), "a"), IsOkAndHolds(DataItem()));
+}
+
 }  // namespace
 }  // namespace koladata::internal

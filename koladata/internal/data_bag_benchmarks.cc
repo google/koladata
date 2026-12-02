@@ -1288,5 +1288,30 @@ void BM_GetAttrMultiAllocContiguousRuns(benchmark::State& state) {
 }
 BENCHMARK(BM_GetAttrMultiAllocContiguousRuns)->Arg(32)->Arg(64);
 
+// Benchmarks repeatedly merging single-item sparse bags from the same big
+// allocation into one mutable bag
+void BM_MergeRepeatedSparseBigAlloc(benchmark::State& state) {
+  const int64_t num_bags = state.range(0);
+  AllocationId alloc = Allocate(std::max<int64_t>(num_bags, 64));
+  std::vector<DataBagImplPtr> bags;
+  bags.reserve(num_bags);
+  for (int64_t i = 0; i < num_bags; ++i) {
+    auto bag = DataBagImpl::CreateEmptyDatabag();
+    CHECK_OK(bag->SetAttr(DataItem(alloc.ObjectByOffset(i)), "a", DataItem(i)));
+    bag->Freeze();
+    bags.push_back(std::move(bag));
+  }
+
+  for (auto _ : state) {
+    auto dst = DataBagImpl::CreateEmptyDatabag();
+    for (const DataBagImplPtr& bag : bags) {
+      CHECK_OK(dst->MergeInplace(*bag));
+    }
+    benchmark::DoNotOptimize(dst);
+  }
+  state.SetItemsProcessed(state.iterations() * num_bags);
+}
+BENCHMARK(BM_MergeRepeatedSparseBigAlloc)->Arg(100)->Arg(1000)->Arg(10000);
+
 }  // namespace
 }  // namespace koladata::internal

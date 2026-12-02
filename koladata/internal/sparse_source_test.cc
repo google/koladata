@@ -349,5 +349,60 @@ TEST(SparseSourceTest, AddIntAndReturnObjectsWithTargetValueErrors) {
                HasSubstr("unsupported type TEXT for integer attribute")));
 }
 
+TEST(SparseSourceTest, TrySet) {
+  AllocationId alloc = Allocate(4);
+  ObjectId a0 = alloc.ObjectByOffset(0);
+  ObjectId a1 = alloc.ObjectByOffset(1);
+  ObjectId a2 = alloc.ObjectByOffset(2);
+  ObjectId other_big = Allocate(4).ObjectByOffset(0);
+  ObjectId small_obj = AllocateSingleObject();
+
+  SparseSource ds(alloc);
+  // Setting an unset object succeeds.
+  ds.TrySet(a0, DataItem(10));
+  EXPECT_EQ(ds.Get(a0), DataItem(10));
+
+  // Existing value is not overwritten.
+  ds.TrySet(a0, DataItem(20));
+  EXPECT_EQ(ds.Get(a0), DataItem(10));
+
+  // Existing removed (empty DataItem) entry is not overwritten.
+  ds.Set(a1, DataItem());
+  ds.TrySet(a1, DataItem(30));
+  EXPECT_EQ(ds.Get(a1), DataItem());
+
+  // Setting an unset object to empty DataItem works and blocks later TrySet.
+  ds.TrySet(a2, DataItem());
+  EXPECT_EQ(ds.Get(a2), DataItem());
+  ds.TrySet(a2, DataItem(40));
+  EXPECT_EQ(ds.Get(a2), DataItem());
+
+  // Objects outside the allocation are ignored.
+  ds.TrySet(other_big, DataItem(50));
+  ds.TrySet(small_obj, DataItem(60));
+  EXPECT_EQ(ds.Get(other_big), std::nullopt);
+  EXPECT_EQ(ds.Get(small_obj), std::nullopt);
+}
+
+TEST(SparseSourceTest, TrySetSmallAlloc) {
+  ObjectId s0 = AllocateSingleObject();
+  ObjectId s1 = AllocateSingleObject();
+  ObjectId big_obj = Allocate(4).ObjectByOffset(0);
+
+  SparseSource ds;
+  ds.TrySet(s0, DataItem(10));
+  EXPECT_EQ(ds.Get(s0), DataItem(10));
+
+  ds.TrySet(s0, DataItem(20));
+  EXPECT_EQ(ds.Get(s0), DataItem(10));
+
+  ds.Set(s1, DataItem());
+  ds.TrySet(s1, DataItem(30));
+  EXPECT_EQ(ds.Get(s1), DataItem());
+
+  ds.TrySet(big_obj, DataItem(40));
+  EXPECT_EQ(ds.Get(big_obj), std::nullopt);
+}
+
 }  // namespace
 }  // namespace koladata::internal

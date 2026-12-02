@@ -104,6 +104,12 @@ void SparseSource::Set(ObjectId object, const DataItem& value) {
   }
 }
 
+void SparseSource::TrySet(ObjectId object, const DataItem& value) {
+  if (ObjectBelongs(object)) {
+    data_item_map_.try_emplace(object, value);
+  }
+}
+
 absl::Status SparseSource::Set(const ObjectIdArray& objects,
                                const DataSliceImpl& values) {
   if (objects.size() != values.size()) {

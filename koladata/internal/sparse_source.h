@@ -71,6 +71,9 @@ class SparseSource {
   // Sets the value for the specified object.
   void Set(ObjectId object, const DataItem& value);
 
+  // Sets the value for the specified object if was unset.
+  void TrySet(ObjectId object, const DataItem& value);
+
   // Sets the values for the specified objects.
   // Returns an error if IsMutable is false.
   // Items with missing ObjectId in `objects` will be ignored

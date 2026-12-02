@@ -204,6 +204,11 @@ bool ValuesAreDifferent(const DataItem& a, const DataItem& b) {
 }
 
 // Merges the given sources ordered by priority into a mutable sparse source.
+// `sources.back()` is expected to be the largest source, so we copy it (it is
+// cheaper than adding values one by one), and then add values from other
+// sources.
+// If we can mutate the first source, and the last source is not much bigger,
+// then the overload `MergeToMutableSparseSource(dst, sources)` is preferable.
 std::shared_ptr<SparseSource> MergeToMutableSparseSource(
     absl::Span<const SparseSource* const> sources) {
   if (sources.empty()) {
@@ -219,6 +224,21 @@ std::shared_ptr<SparseSource> MergeToMutableSparseSource(
     }
   }
   return result;
+}
+
+// Similar to the previous function, but merges everything into mutable `dst`.
+// The preexisting values in `dst` have highest priority. Values from
+// `sources.back()` has the lowest priority and are overridden by all other.
+void MergeToMutableSparseSource(SparseSource& dst,
+                                absl::Span<const SparseSource* const> sources) {
+  for (const SparseSource* source : sources) {
+    if (source == &dst) {
+      continue;
+    }
+    for (const auto& [key, item] : source->GetAll()) {
+      dst.TrySet(key, item);
+    }
+  }
 }
 
 void StripIfFirstArrayIsSuffix(DataBagImpl::ConstSparseSourceArray& a,
@@ -3790,8 +3810,14 @@ absl::Status DataBagImpl::MergeBigAllocImpl(
       DCHECK(this_collection.mutable_dense_source == nullptr);
       DCHECK(this_collection.const_dense_source == nullptr);
       DCHECK(other_dense_sources.empty());
-      this_collection.mutable_sparse_source =
-          MergeToMutableSparseSource(this_sparse_sources);
+
+      if (this_collection.mutable_sparse_source == nullptr) {
+        this_collection.mutable_sparse_source =
+            MergeToMutableSparseSource(this_sparse_sources);
+      } else if (this_collection.lookup_parent) {
+        MergeToMutableSparseSource(*this_collection.mutable_sparse_source,
+                                   this_sparse_sources);
+      }
       this_collection.lookup_parent = false;
       RETURN_IF_ERROR(MergeToMutableSparseSourceOnlySparse(
           *this_collection.mutable_sparse_source, other_sparse_sources, options,
