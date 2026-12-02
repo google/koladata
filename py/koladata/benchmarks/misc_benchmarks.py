@@ -14,6 +14,9 @@
 
 """Misc Koladata benchmarks."""
 
+from collections.abc import Callable
+from concurrent import futures
+import functools
 import time
 
 from arolla import arolla
@@ -536,6 +539,83 @@ def incremental_bag_mutable(state):
     for stub, delta_bag in zip(stubs, bags):
       mut_bag.merge_inplace(delta_bag, overwrite=False)
       _probe_step_slice(stub, mut_bag)
+
+
+_DEALLOC_OPS_PER_ITER = 8_000
+
+
+def _run_dealloc_benchmark(
+    state: google_benchmark.State,
+    op: Callable[[], object],
+    num_threads: int,
+) -> None:
+  """Runs `op` across `num_threads` threads, timing total wall time."""
+  if num_threads == 1:
+    ops_per_iter = _DEALLOC_OPS_PER_ITER
+    while state:
+      for _ in range(ops_per_iter):
+        op()
+  else:
+    ops_per_thread = _DEALLOC_OPS_PER_ITER // num_threads
+    ops_per_iter = ops_per_thread * num_threads
+
+    def work() -> None:
+      for _ in range(ops_per_thread):
+        op()
+
+    with futures.ThreadPoolExecutor(max_workers=num_threads) as pool:
+      # Warm up worker threads before timing starts.
+      for f in [pool.submit(work) for _ in range(num_threads)]:
+        f.result()
+      while state:
+        for f in [pool.submit(work) for _ in range(num_threads)]:
+          f.result()
+
+  total_ops = state.iterations * ops_per_iter
+  state.items_processed = total_ops
+  state.counters['op_time'] = google_benchmark.Counter(
+      total_ops,
+      google_benchmark.Counter.kIsRate | google_benchmark.Counter.kInvert,
+  )
+
+
+def _dealloc_benchmark(fn: Callable[[], Callable[[], object]]):
+  @google_benchmark.register
+  @google_benchmark.option.use_real_time()
+  @google_benchmark.option.arg_names(['threads'])
+  @google_benchmark.option.args([1])
+  @google_benchmark.option.args([8])
+  @google_benchmark.option.args([16])
+  @functools.wraps(fn)
+  def wrapper(state: google_benchmark.State) -> None:
+    _run_dealloc_benchmark(state, fn(), state.range(0))
+
+  return wrapper
+
+
+@_dealloc_benchmark
+def dealloc_data_item_scalar():
+  return functools.partial(kd.item, 42)
+
+
+@_dealloc_benchmark
+def dealloc_data_slice_shared_bag():
+  return functools.partial(kd.slice([1, 2, 3]).with_bag, kd.mutable_bag())
+
+
+@_dealloc_benchmark
+def dealloc_data_slice_shared_large():
+  return kd.range(100_000).no_bag
+
+
+@_dealloc_benchmark
+def dealloc_data_bag_shared():
+  return kd.new(x=1).get_bag
+
+
+@_dealloc_benchmark
+def dealloc_data_bag_unique():
+  return kd.mutable_bag
 
 
 if __name__ == '__main__':

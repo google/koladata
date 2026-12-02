@@ -6586,5 +6586,28 @@ TEST(CastOrUpdateSchema, SimpleTest) {
       IsOkAndHolds(IsEquivalentTo(test::DataItem(42.0f))));
 }
 
+TEST(DataSliceTest, UnsafeIsUnique) {
+  DataSlice item = test::DataItem(42);
+  EXPECT_TRUE(UnsafeIsUnique(item));
+  {
+    DataSlice item_copy = item;
+    EXPECT_FALSE(UnsafeIsUnique(item));
+    EXPECT_FALSE(UnsafeIsUnique(item_copy));
+  }
+  EXPECT_TRUE(UnsafeIsUnique(item));
+
+  DataSlice slice = test::DataSlice<int32_t>({1, 2, 3});
+  EXPECT_TRUE(UnsafeIsUnique(slice));
+  EXPECT_TRUE(internal::UnsafeIsUnique(slice.slice()));
+  {
+    DataSlice no_bag_view = slice.WithBag(nullptr);
+    EXPECT_TRUE(UnsafeIsUnique(slice));
+    EXPECT_TRUE(UnsafeIsUnique(no_bag_view));
+    EXPECT_FALSE(internal::UnsafeIsUnique(slice.slice()));
+    EXPECT_FALSE(internal::UnsafeIsUnique(no_bag_view.slice()));
+  }
+  EXPECT_TRUE(internal::UnsafeIsUnique(slice.slice()));
+}
+
 }  // namespace
 }  // namespace koladata

@@ -17,7 +17,7 @@
 load("@pip_deps//:requirements.bzl", "requirement")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_python//python:defs.bzl", "py_library", "py_test")
-load("//py/koladata/dynamic_deps:py_extension.bzl", "koladata_py_extension")
+load("//py/koladata/dynamic_deps:py_extension.bzl", "koladata_py_extension", "koladata_pybind_extension")
 
 package(default_visibility = ["//koladata:internal"])
 
@@ -905,5 +905,50 @@ py_test(
         "//py/koladata/testing",
         "@com_google_absl_py//absl/testing:absltest",
         "@com_google_absl_py//absl/testing:parameterized",
+    ],
+)
+
+koladata_pybind_extension(
+    name = "testing_clib",
+    testonly = True,
+    srcs = ["testing_clib.cc"],
+    deps = [
+        ":data_slice_cc_lib",
+        "//koladata:data_bag",
+        "//koladata:data_slice",
+        "//koladata/internal:data_item",
+        "//koladata/internal:data_slice",
+        "//koladata/internal:dtype",
+        "//koladata/internal:object_id",
+        "//koladata/internal:types_buffer",
+        "//py/koladata/base:wrap_utils",
+    ],
+)
+
+py_test(
+    name = "data_slice_dealloc_test",
+    srcs = ["data_slice_dealloc_test.py"],
+    deps = [
+        ":data_bag",
+        ":data_slice",
+        ":list_item",
+        ":schema_constants",
+        ":testing_clib",
+        "//py:python_path",
+        "@com_google_absl_py//absl/testing:absltest",
+        "@com_google_arolla//py/arolla",
+    ],
+)
+
+py_test(
+    name = "data_bag_dealloc_test",
+    srcs = ["data_bag_dealloc_test.py"],
+    deps = [
+        ":data_bag",
+        ":data_slice",
+        ":testing_clib",
+        "//py:python_path",
+        "@com_google_absl_py//absl/testing:absltest",
+        "@com_google_arolla//py/arolla",
     ],
 )

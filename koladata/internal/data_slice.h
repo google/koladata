@@ -312,6 +312,7 @@ class DataSliceImpl {
  private:
   friend class SliceBuilder;
   friend struct DataSliceImplTestFriend;
+  friend bool UnsafeIsUnique(const DataSliceImpl& impl) noexcept;
 
   struct Internal;
 
@@ -612,6 +613,14 @@ DataSliceImpl DataSliceImpl::CreateWithTypesBuffer(TypesBuffer types_buffer,
 
 
 using DataSlicePtr = std::unique_ptr<DataSliceImpl>;
+
+// Returns true if `impl` is the sole owner of its internal storage.
+//
+// IMPORTANT: Marked "unsafe" for the same reason as `arolla::UnsafeIsUnique`:
+// intended only for advisory performance heuristics.
+[[nodiscard]] inline bool UnsafeIsUnique(const DataSliceImpl& impl) noexcept {
+  return arolla::UnsafeIsUnique(impl.internal_);
+}
 
 }  // namespace koladata::internal
 

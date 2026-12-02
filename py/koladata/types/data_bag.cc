@@ -37,6 +37,7 @@
 #include "arolla/qtype/qtype_traits.h"
 #include "arolla/qtype/typed_value.h"
 #include "arolla/qtype/unspecified_qtype.h"
+#include "arolla/util/refcount_ptr.h"
 #include "arolla/util/unit.h"
 #include "koladata/adoption_utils.h"
 #include "koladata/data_bag.h"
@@ -1970,6 +1971,27 @@ Returns:
     {nullptr} /* sentinel */
 };
 
+PyTypeObject* absl_nullable g_py_data_bag_type = nullptr;  // Never freed.
+
+void PyDataBag_dealloc(PyObject* self) {
+  arolla::python::DCheckPyGIL();
+  PyTypeObject* tp = Py_TYPE(self);
+  DCHECK(tp->tp_flags & Py_TPFLAGS_HEAPTYPE);
+  auto* self_qvalue = reinterpret_cast<arolla::python::PyQValueObject*>(self);
+  auto& typed_value = self_qvalue->fields.typed_value;
+  if (!arolla::UnsafeResetIfNotUnique(typed_value) &&
+      typed_value.GetType() == arolla::GetQType<DataBagPtr>() &&
+      !arolla::UnsafeIsUnique(typed_value.UnsafeAs<DataBagPtr>())) {
+    if (self_qvalue->weakrefs != nullptr) {
+      PyObject_ClearWeakRefs(self);
+    }
+    [[maybe_unused]] arolla::TypedValue dropped = std::move(typed_value);
+  }
+  DCHECK(g_py_data_bag_type != nullptr);
+  g_py_data_bag_type->tp_base->tp_dealloc(self);
+  Py_DECREF(tp);
+}
+
 // Creates and initializes PyTypeObject for Python DataBag class. Returns a new
 // reference, or nullptr and sets a Python exception on failure.
 PyTypeObject* absl_nullable CreatePyDataBagType() {
@@ -1982,8 +2004,7 @@ PyTypeObject* absl_nullable CreatePyDataBagType() {
   }
   PyType_Slot slots[] = {
       {Py_tp_base, py_qvalue_type.get()},
-      // NOTE: For now there is no need for alloc/dealloc, as everything is
-      // handled by PyQValueObject's dealloc method.
+      {Py_tp_dealloc, (void*)PyDataBag_dealloc},
       {Py_tp_methods, kPyDataBag_methods},
       {0, nullptr},
   };
@@ -2003,8 +2024,6 @@ PyTypeObject* absl_nullable CreatePyDataBagType() {
   }
   return reinterpret_cast<PyTypeObject*>(qvalue_subtype.release());
 }
-
-PyTypeObject* absl_nullable g_py_data_bag_type = nullptr;  // Never freed.
 
 }  // namespace
 

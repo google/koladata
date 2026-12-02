@@ -681,7 +681,17 @@ class DataSlice {
 
   // RefcountPtr is used to ensure cheap DataSlice copying.
   arolla::RefcountPtr<Internal> internal_;
+
+  friend bool UnsafeIsUnique(const DataSlice& ds) noexcept;
 };
+
+// Returns true if `ds` is the sole owner of its internal storage.
+//
+// IMPORTANT: Marked "unsafe" for the same reason as `arolla::UnsafeIsUnique`:
+// intended only for advisory performance heuristics.
+[[nodiscard]] inline bool UnsafeIsUnique(const DataSlice& ds) noexcept {
+  return arolla::UnsafeIsUnique(ds.internal_);
+}
 
 // Creates a DataSlice with `shape` and `schema` and no data.
 absl::StatusOr<DataSlice> EmptyLike(const DataSlice::JaggedShape& shape,

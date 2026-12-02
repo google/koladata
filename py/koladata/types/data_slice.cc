@@ -36,10 +36,12 @@
 #include "absl/strings/string_view.h"
 #include "arolla/dense_array/dense_array.h"
 #include "arolla/expr/expr.h"
+#include "arolla/expr/quote.h"
 #include "arolla/jagged_shape/dense_array/qtype/qtype.h"
 #include "arolla/qtype/qtype_traits.h"
 #include "arolla/qtype/typed_value.h"
 #include "arolla/util/bytes.h"
+#include "arolla/util/refcount_ptr.h"
 #include "arolla/util/status.h"
 #include "arolla/util/text.h"
 #include "arolla/util/unit.h"
@@ -1396,6 +1398,27 @@ PyGetSetDef kPyDataSlice_getset[] = {
     {nullptr}, /* sentinel */
 };
 
+PyTypeObject* absl_nullable g_py_data_slice_type = nullptr;  // Never freed.
+
+void PyDataSlice_dealloc(PyObject* self) {
+  arolla::python::DCheckPyGIL();
+  PyTypeObject* tp = Py_TYPE(self);
+  DCHECK(tp->tp_flags & Py_TPFLAGS_HEAPTYPE);
+  auto* self_qvalue = reinterpret_cast<arolla::python::PyQValueObject*>(self);
+  auto& typed_value = self_qvalue->fields.typed_value;
+  if (!arolla::UnsafeResetIfNotUnique(typed_value) &&
+      typed_value.GetType() == arolla::GetQType<DataSlice>() &&
+      IsCheapToDestroyDataSlice(typed_value.UnsafeAs<DataSlice>())) {
+    if (self_qvalue->weakrefs != nullptr) {
+      PyObject_ClearWeakRefs(self);
+    }
+    [[maybe_unused]] arolla::TypedValue dropped = std::move(typed_value);
+  }
+  DCHECK(g_py_data_slice_type != nullptr);
+  g_py_data_slice_type->tp_base->tp_dealloc(self);
+  Py_DECREF(tp);
+}
+
 // Creates and initializes PyTypeObject for Python DataSlice class.
 // Returns a new reference, or nullptr and sets a Python exception on failure.
 PyTypeObject* absl_nullable CreatePyDataSliceType() {
@@ -1407,8 +1430,7 @@ PyTypeObject* absl_nullable CreatePyDataSliceType() {
   }
   PyType_Slot slots[] = {
       {Py_tp_base, py_qvalue_type.get()},
-      // NOTE: For now there is no need for alloc/dealloc, as everything is
-      // handled by PyQValueObject's dealloc method.
+      {Py_tp_dealloc, (void*)PyDataSlice_dealloc},
       {Py_tp_getattro, (void*)PyDataSlice_getattro},
       {Py_tp_setattro, (void*)PyDataSlice_setattro},
       {Py_tp_methods, kPyDataSlice_methods},
@@ -1442,8 +1464,6 @@ PyTypeObject* absl_nullable CreatePyDataSliceType() {
   }
   return reinterpret_cast<PyTypeObject*>(qvalue_subtype.release());
 }
-
-PyTypeObject* absl_nullable g_py_data_slice_type = nullptr;  // Never freed.
 
 }  // namespace
 
@@ -1513,6 +1533,50 @@ PyObject* absl_nullable PyDataSliceModule_get_reserved_attrs(
     }
   }
   return py_set.release();
+}
+
+bool IsCheapToDestroyDataSlice(const DataSlice& ds) noexcept {
+  // 256 KiB matches tcmalloc's `kMaxSize` per-allocation cutoff between
+  // lock-free per-CPU/thread caches and the global PageHeap.
+  constexpr size_t kMaxCheapDestroyBytes = 256 * 1024;
+  if (!UnsafeIsUnique(ds)) {
+    return true;
+  }
+  if (const DataBagPtr& db = ds.GetBag();
+      db != nullptr && arolla::UnsafeIsUnique(db)) {
+    return false;
+  }
+  if (ds.is_item()) {
+    return ds.item().VisitValue([&]<class T>(const T& v) noexcept {
+      if constexpr (std::is_same_v<T, arolla::expr::ExprQuote>) {
+        return false;
+      } else if constexpr (std::is_same_v<T, arolla::Text>) {
+        return v.view().size() <= kMaxCheapDestroyBytes;
+      } else if constexpr (std::is_same_v<T, arolla::Bytes>) {
+        return v.size() <= kMaxCheapDestroyBytes;
+      } else {
+        return true;
+      }
+    });
+  }
+  const internal::DataSliceImpl& impl = ds.slice();
+  if (!internal::UnsafeIsUnique(impl)) {
+    return true;
+  }
+  // Bounds `types_buffer` (<= 256 KiB) and presence bitmaps (<= 32 KiB),
+  // including for `Unit` (`VoidBuffer::memory_usage() == 0`).
+  if (impl.size() > kMaxCheapDestroyBytes) {
+    return false;
+  }
+  bool is_cheap = true;
+  impl.VisitValues([&]<class T>(const arolla::DenseArray<T>& array) noexcept {
+    if constexpr (std::is_same_v<T, arolla::expr::ExprQuote>) {
+      is_cheap = false;
+    } else if (array.values.memory_usage() > kMaxCheapDestroyBytes) {
+      is_cheap = false;
+    }
+  });
+  return is_cheap;
 }
 
 }  // namespace koladata::python

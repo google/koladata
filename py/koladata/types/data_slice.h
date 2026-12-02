@@ -18,6 +18,7 @@
 #include <Python.h>
 
 #include "absl/base/nullability.h"
+#include "koladata/data_slice.h"
 
 namespace koladata::python {
 
@@ -50,6 +51,12 @@ PyObject* absl_nullable PyDataSliceModule_register_reserved_class_method_name(
 // register_reserved_class_method_name.
 PyObject* absl_nullable PyDataSliceModule_get_reserved_attrs(
     PyObject* /*module*/);
+
+// Advisory heuristic returning true if destroying `ds` is expected to be fast
+// and bounded enough to run without releasing the Python GIL.
+//
+// Exposed in this header for testing purposes only.
+bool IsCheapToDestroyDataSlice(const DataSlice& ds) noexcept;
 
 }  // namespace koladata::python
 
