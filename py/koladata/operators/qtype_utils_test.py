@@ -26,6 +26,7 @@ from koladata.types import iterable_qvalue
 from koladata.types import jagged_shape
 from koladata.types import qtypes
 
+koda_internal_functor = kde_operators.internal.functor
 koda_internal_parallel = kde_operators.internal.parallel
 
 
@@ -604,6 +605,44 @@ class KodaQTypesTest(absltest.TestCase):
         _op(data_slice.DataSlice.from_vals(1))
 
     # Make sure we can serialize operators using expect_executor.
+    _ = arolla.s11n.dumps(_op)
+
+  def test_expect_functor_or_bound_functor(self):
+    @arolla.optools.as_lambda_operator(
+        'op4.name',
+        qtype_constraints=[
+            qtype_utils.expect_functor_or_bound_functor(arolla.P.x)
+        ],
+    )
+    def _op(x):
+      return x
+
+    ds_val = data_slice.DataSlice.from_vals(1)
+    with self.subTest('success'):
+      _op(ds_val)
+      _op(koda_internal_functor.make_bound_functor(ds_val))
+      _op(koda_internal_functor.make_bound_functor(ds_val, arolla.int32(2)))
+
+    with self.subTest('failure'):
+      with self.assertRaisesRegex(
+          ValueError,
+          'expected a functor or bound functor, got x: INT32',
+      ):
+        _op(arolla.int32(1))
+      with self.assertRaisesRegex(
+          ValueError,
+          re.escape(
+              'expected a functor or bound functor, got x: tuple<DATA_SLICE>'
+          ),
+      ):
+        _op(arolla.tuple(ds_val))
+      with self.assertRaisesRegex(
+          ValueError,
+          'expected a functor or bound functor, got x: UNSPECIFIED',
+      ):
+        _op(arolla.unspecified())
+
+    # Make sure we can serialize operators using this constraint.
     _ = arolla.s11n.dumps(_op)
 
 

@@ -36,6 +36,28 @@
 
 namespace koladata::functor {
 
+absl::StatusOr<arolla::QTypePtr> GetBoundFunctorQType(
+    arolla::QTypePtr absl_nullable prefix_args_qtype) {
+  if (prefix_args_qtype == arolla::GetNothingQType()) {
+    return arolla::GetNothingQType();
+  }
+  if (prefix_args_qtype == nullptr ||
+      !arolla::IsTupleQType(prefix_args_qtype)) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "expected a tuple QType, got %s",
+        prefix_args_qtype == nullptr ? "nullptr" : prefix_args_qtype->name()));
+  }
+  const auto& prefix_fields = prefix_args_qtype->type_fields();
+  std::vector<arolla::QTypePtr> field_qtypes;
+  field_qtypes.reserve(1 + prefix_fields.size());
+  field_qtypes.push_back(arolla::GetQType<DataSlice>());
+  for (const auto& field : prefix_fields) {
+    field_qtypes.push_back(field.GetType());
+  }
+  return arolla::GetLabeledQType(arolla::MakeTupleQType(field_qtypes),
+                                 kBoundFunctorQTypeLabel);
+}
+
 bool IsBoundFunctorQType(arolla::QTypePtr absl_nullable qtype) {
   if (qtype == nullptr ||
       arolla::GetQTypeLabel(qtype) != kBoundFunctorQTypeLabel) {

@@ -386,10 +386,32 @@ cc_library(
 )
 
 cc_library(
+    name = "bound_functor_operator",
+    srcs = ["bound_functor_operator.cc"],
+    hdrs = ["bound_functor_operator.h"],
+    deps = [
+        ":bound_functor",
+        "//koladata:data_slice",
+        "//koladata:data_slice_qtype",
+        "//koladata/internal/op_utils:qexpr",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/types:span",
+        "@com_google_arolla//arolla/memory",
+        "@com_google_arolla//arolla/qexpr",
+        "@com_google_arolla//arolla/qtype",
+        "@com_google_arolla//arolla/util:status_backport",
+    ],
+)
+
+cc_library(
     name = "operators",
     srcs = ["operators.cc"],
     deps = [
         ":bind_operator",
+        ":bound_functor",
+        ":bound_functor_operator",
         ":call_operator",
         ":expr_fn_operator",
         ":is_fn_operator",
@@ -398,6 +420,8 @@ cc_library(
         ":with_assertion_operator",
         "//koladata:data_slice_qtype",
         "//koladata/internal/op_utils:qexpr",
+        "@com_google_arolla//arolla/memory",
+        "@com_google_arolla//arolla/qtype",
     ],
     alwayslink = 1,
 )

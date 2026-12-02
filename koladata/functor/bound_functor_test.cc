@@ -43,6 +43,7 @@
 namespace koladata::functor {
 namespace {
 
+using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 
 arolla::TypedValue MakeBoundFunctorValue(
@@ -225,6 +226,30 @@ TEST(BoundFunctorTest, ErrorPropagation) {
   EXPECT_THAT(
       CallBoundFunctorWithCompilationCache(bound.AsRef(), {arg.AsRef()}, {}),
       StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(BoundFunctorTest, GetBoundFunctorQType) {
+  ASSERT_OK_AND_ASSIGN(arolla::QTypePtr empty_bound_qt,
+                       GetBoundFunctorQType(arolla::MakeTupleQType({})));
+  EXPECT_TRUE(IsBoundFunctorQType(empty_bound_qt));
+  EXPECT_EQ(arolla::DecayDerivedQType(empty_bound_qt),
+            arolla::MakeTupleQType({arolla::GetQType<DataSlice>()}));
+
+  ASSERT_OK_AND_ASSIGN(
+      arolla::QTypePtr one_arg_bound_qt,
+      GetBoundFunctorQType(
+          arolla::MakeTupleQType({arolla::GetQType<int32_t>()})));
+  EXPECT_TRUE(IsBoundFunctorQType(one_arg_bound_qt));
+  EXPECT_EQ(arolla::DecayDerivedQType(one_arg_bound_qt),
+            arolla::MakeTupleQType(
+                {arolla::GetQType<DataSlice>(), arolla::GetQType<int32_t>()}));
+
+  EXPECT_THAT(GetBoundFunctorQType(arolla::GetNothingQType()),
+              IsOkAndHolds(arolla::GetNothingQType()));
+  EXPECT_THAT(GetBoundFunctorQType(arolla::GetQType<int32_t>()),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(GetBoundFunctorQType(nullptr),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 }  // namespace

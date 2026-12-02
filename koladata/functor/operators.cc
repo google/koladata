@@ -14,15 +14,19 @@
 //
 #include <memory>
 
+#include "arolla/memory/optional_value.h"
+#include "arolla/qtype/qtype.h"
 #include "koladata/data_slice_qtype.h"
-#include "koladata/internal/op_utils/qexpr.h"
 #include "koladata/functor/bind_operator.h"
+#include "koladata/functor/bound_functor.h"
+#include "koladata/functor/bound_functor_operator.h"
 #include "koladata/functor/call_operator.h"
 #include "koladata/functor/expr_fn_operator.h"
 #include "koladata/functor/is_fn_operator.h"
 #include "koladata/functor/map_operator.h"
 #include "koladata/functor/while_operator.h"
 #include "koladata/functor/with_assertion_operator.h"
+#include "koladata/internal/op_utils/qexpr.h"
 
 namespace koladata::functor {
 namespace {
@@ -46,6 +50,13 @@ OPERATOR("kd.functor.is_fn", IsFn);
 OPERATOR_FAMILY("kd.functor.map", std::make_unique<MapOperatorFamily>());
 OPERATOR_FAMILY("kd.functor.map_reduce_update",
                 std::make_unique<MapReduceUpdateOperatorFamily>());
+OPERATOR("koda_internal.functor.get_bound_functor_qtype", GetBoundFunctorQType);
+OPERATOR("koda_internal.functor.is_bound_functor_qtype",
+         [](arolla::QTypePtr qtype) -> arolla::OptionalUnit {
+           return arolla::OptionalUnit(IsBoundFunctorQType(qtype));
+         });
+OPERATOR_FAMILY("koda_internal.functor.make_bound_functor",
+                std::make_unique<MakeBoundFunctorOperatorFamily>());
 OPERATOR_FAMILY("koda_internal.functor.pack_as_literal",
                 std::make_unique<PackAsLiteralOperatorFamily>());
 // go/keep-sorted end

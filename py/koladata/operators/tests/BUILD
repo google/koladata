@@ -9491,6 +9491,55 @@ py_test(
 )
 
 py_test(
+    name = "koda_internal_functor_get_bound_functor_qtype_test",
+    srcs = ["koda_internal_functor_get_bound_functor_qtype_test.py"],
+    deps = [
+        "//py:python_path",
+        "//py/koladata/expr:input_container",
+        "//py/koladata/expr:view",
+        "//py/koladata/operators:kde_operators",
+        "//py/koladata/types:qtypes",
+        "@com_google_absl_py//absl/testing:absltest",
+        "@com_google_arolla//py/arolla",
+    ],
+)
+
+py_test(
+    name = "koda_internal_functor_is_bound_functor_qtype_test",
+    srcs = ["koda_internal_functor_is_bound_functor_qtype_test.py"],
+    deps = [
+        "//py:python_path",
+        "//py/koladata/expr:input_container",
+        "//py/koladata/expr:view",
+        "//py/koladata/functor:functor_factories",
+        "//py/koladata/operators:kde_operators",
+        "//py/koladata/types:data_slice",
+        "//py/koladata/types:qtypes",
+        "@com_google_absl_py//absl/testing:absltest",
+        "@com_google_arolla//py/arolla",
+        "@com_google_arolla//py/arolla/derived_qtype",
+    ],
+)
+
+py_test(
+    name = "koda_internal_functor_make_bound_functor_test",
+    srcs = ["koda_internal_functor_make_bound_functor_test.py"],
+    deps = [
+        "//py:python_path",
+        "//py/koladata/expr:input_container",
+        "//py/koladata/expr:view",
+        "//py/koladata/functor:functor_factories",
+        "//py/koladata/operators:kde_operators",
+        "//py/koladata/testing",
+        "//py/koladata/types:data_slice",
+        "//py/koladata/types:qtypes",
+        "@com_google_absl_py//absl/testing:absltest",
+        "@com_google_arolla//py/arolla",
+        "@com_google_arolla//py/arolla/derived_qtype",
+    ],
+)
+
+py_test(
     name = "koda_internal_functor_pack_as_literal_test",
     srcs = ["koda_internal_functor_pack_as_literal_test.py"],
     deps = [

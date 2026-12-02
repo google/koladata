@@ -1008,6 +1008,7 @@ py_library(
         ":optools",
         ":qtype_utils",
         "//py:python_path",
+        "//py/koladata/expr:view",
         "//py/koladata/types:qtypes",
         "@com_google_arolla//py/arolla",
     ],

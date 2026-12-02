@@ -34,6 +34,13 @@ namespace koladata::functor {
 inline constexpr absl::string_view kBoundFunctorQTypeLabel =
     "koladata.functor.bound_functor";
 
+// Returns the bound functor derived QType for a functor paired with the
+// prefix arguments described by `prefix_args_qtype` (which must be a tuple
+// QType, or `arolla::GetNothingQType()` which passes through as `NOTHING` for
+// QType inference).
+absl::StatusOr<arolla::QTypePtr> GetBoundFunctorQType(
+    arolla::QTypePtr absl_nullable prefix_args_qtype);
+
 // Returns true if `qtype` is a bound functor derived QType.
 bool IsBoundFunctorQType(arolla::QTypePtr absl_nullable qtype);
 

@@ -26,6 +26,9 @@ M, P = arolla.M, arolla.P
 # defined when the operator library is fully loaded. This is necessary to break
 # the circular dependency, as the operator library potentially depends on
 # qtype_utils.py.
+is_bound_functor_qtype = arolla.abc.unsafe_make_registered_operator(
+    'koda_internal.functor.is_bound_functor_qtype'
+)
 is_iterable_qtype = arolla.abc.unsafe_make_registered_operator(
     'koda_internal.iterables.is_iterable_qtype'
 )
@@ -331,6 +334,17 @@ def expect_stream_or_unspecified(
             f' {arolla.optools.constraints.name_type_msg(param)}'
         ),
     )
+
+
+def expect_functor_or_bound_functor(param) -> constraints.QTypeConstraint:
+  """Returns a constraint that `param` is a functor or bound functor."""
+  return (
+      (param == qtypes.DATA_SLICE) | is_bound_functor_qtype(param),
+      (
+          'expected a functor or bound functor, got'
+          f' {arolla.optools.constraints.name_type_msg(param)}'
+      ),
+  )
 
 
 def expect_stream_or_future(
