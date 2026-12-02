@@ -1099,6 +1099,57 @@ class KodaInternalParallelTransformTest(absltest.TestCase):
     )
     self.assertEqual(expr_eval.get_compilation_cache_stats().misses, before)
 
+  def test_flat_map_no_recompilation(self):
+    inner = user_facing_kd.fn(
+        lambda x: user_facing_kd.iterables.make(x, x + 10)
+    )
+    chain_fn = user_facing_kd.fn(
+        lambda items: user_facing_kd.functor.flat_map_chain(items, inner)
+    )
+    interleaved_fn = user_facing_kd.fn(
+        lambda items: user_facing_kd.functor.flat_map_interleaved(items, inner)
+    )
+    items_1 = user_facing_kd.iterables.make(1, 2)
+    items_2 = user_facing_kd.iterables.make(5, 6, 7)
+
+    self.assertEqual(
+        list(
+            user_facing_kd.parallel.yield_multithreaded(
+                chain_fn, items_1, max_threads=2
+            )
+        ),
+        [1, 11, 2, 12],
+    )
+    before = expr_eval.get_compilation_cache_stats().misses
+    self.assertEqual(
+        list(
+            user_facing_kd.parallel.yield_multithreaded(
+                chain_fn, items_2, max_threads=2
+            )
+        ),
+        [5, 15, 6, 16, 7, 17],
+    )
+    self.assertEqual(expr_eval.get_compilation_cache_stats().misses, before)
+
+    self.assertCountEqual(
+        list(
+            user_facing_kd.parallel.yield_multithreaded(
+                interleaved_fn, items_1, max_threads=2
+            )
+        ),
+        [1, 11, 2, 12],
+    )
+    before = expr_eval.get_compilation_cache_stats().misses
+    self.assertCountEqual(
+        list(
+            user_facing_kd.parallel.yield_multithreaded(
+                interleaved_fn, items_2, max_threads=2
+            )
+        ),
+        [5, 15, 6, 16, 7, 17],
+    )
+    self.assertEqual(expr_eval.get_compilation_cache_stats().misses, before)
+
   def test_qtype_signatures(self):
     parallel_transform_config_qtype = expr_eval.eval(
         kde_internal.parallel.get_transform_config_qtype()

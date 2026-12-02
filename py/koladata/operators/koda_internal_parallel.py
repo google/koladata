@@ -2669,18 +2669,19 @@ def _parallel_stream_make_unordered(executor, items, value_type_as):
 def _create_as_parallel_wrapping_fn():
   """Creates a functor wrapping the argument in as_parallel before forwarding."""
   kind_enum = signature_utils.ParameterKind
-  V = input_container.InputContainer('V')  # pylint: disable=invalid-name
   I = input_container.InputContainer('I')  # pylint: disable=invalid-name
   return py_functors_base_py_ext.create_functor(
       introspection.pack_expr(
-          V.fn(V.executor, as_parallel(I.x), return_type_as=V.return_type_as)
+          I.fn(I.executor, as_parallel(I.x), return_type_as=I.return_type_as)
       ),
       signature_utils.signature([
+          signature_utils.parameter('executor', kind_enum.POSITIONAL_ONLY),
+          signature_utils.parameter('fn', kind_enum.POSITIONAL_ONLY),
+          signature_utils.parameter(
+              'return_type_as', kind_enum.POSITIONAL_ONLY
+          ),
           signature_utils.parameter('x', kind_enum.POSITIONAL_ONLY),
       ]),
-      fn=_NONE,
-      executor=_NONE,
-      return_type_as=_NONE,
   )
 
 
@@ -2702,11 +2703,8 @@ def _parallel_stream_flat_map_chain(
 ):
   """The parallel version of iterables.flat_map_chain."""
   stream_type_as = _single_element_stream_from_parallel(value_type_as, executor)
-  wrapped_fn = core.clone(
-      _AS_PARALLEL_WRAPPING_FN,
-      fn=koda_internal_functor.pack_as_literal(transformed_fn),
-      executor=koda_internal_functor.pack_as_literal(executor),
-      return_type_as=koda_internal_functor.pack_as_literal(stream_type_as),
+  wrapped_fn = koda_internal_functor.make_bound_functor(
+      _AS_PARALLEL_WRAPPING_FN, executor, transformed_fn, stream_type_as
   )
   return stream_chain_from_stream(
       stream_map(
@@ -2733,11 +2731,8 @@ def _parallel_stream_flat_map_interleaved(
 ):
   """The parallel version of iterables.flat_map_interleaved."""
   stream_type_as = _single_element_stream_from_parallel(value_type_as, executor)
-  wrapped_fn = core.clone(
-      _AS_PARALLEL_WRAPPING_FN,
-      fn=koda_internal_functor.pack_as_literal(transformed_fn),
-      executor=koda_internal_functor.pack_as_literal(executor),
-      return_type_as=koda_internal_functor.pack_as_literal(stream_type_as),
+  wrapped_fn = koda_internal_functor.make_bound_functor(
+      _AS_PARALLEL_WRAPPING_FN, executor, transformed_fn, stream_type_as
   )
   return stream_interleave_from_stream(
       stream_map_unordered(
