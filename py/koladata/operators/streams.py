@@ -212,6 +212,7 @@ def interleave_from_stream(stream_of_streams):
 @optools.as_lambda_operator(
     'kd.streams.map',
     qtype_constraints=[
+        qtype_utils.expect_data_slice(P.fn),
         qtype_utils.expect_executor_or_unspecified(P.executor),
     ],
 )
@@ -250,6 +251,7 @@ def map_(
 @optools.as_lambda_operator(
     'kd.streams.map_unordered',
     qtype_constraints=[
+        qtype_utils.expect_data_slice(P.fn),
         qtype_utils.expect_executor_or_unspecified(P.executor),
     ],
 )

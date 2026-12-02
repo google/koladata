@@ -977,6 +977,7 @@ cc_library(
         "//koladata:arolla_utils",
         "//koladata:data_slice",
         "//koladata:data_slice_qtype",
+        "//koladata/functor:bound_functor",
         "//koladata/functor:call",
         "//koladata/internal/op_utils:qexpr",
         "//koladata/iterables:iterable_qtype",

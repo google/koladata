@@ -48,6 +48,7 @@
 #include "koladata/arolla_utils.h"
 #include "koladata/data_slice.h"
 #include "koladata/data_slice_qtype.h"
+#include "koladata/functor/bound_functor.h"
 #include "koladata/functor/call.h"
 #include "koladata/functor/parallel/executor.h"
 #include "koladata/functor/parallel/future.h"
@@ -604,11 +605,12 @@ StreamFromIterableOperatorFamily::DoGetOperator(
 
 namespace {
 
-auto MakeStreamMapFunctor(DataSlice functor_ds,
+auto MakeStreamMapFunctor(arolla::TypedValue functor,
                           arolla::QTypePtr return_value_qtype) {
-  return [functor_ds = std::move(functor_ds), return_value_qtype](
+  return [functor = std::move(functor), return_value_qtype](
              arolla::TypedRef item) -> absl::StatusOr<arolla::TypedValue> {
-    auto return_value = CallFunctorWithCompilationCache(functor_ds, {item}, {});
+    auto return_value =
+        CallBoundFunctorWithCompilationCache(functor.AsRef(), {item}, {});
     if (return_value.ok() && return_value->GetType() != return_value_qtype)
         [[unlikely]] {
       return absl::InvalidArgumentError(absl::StrFormat(
@@ -633,15 +635,18 @@ class StreamMapOp final : public arolla::QExprOperator {
         "koda_internal.parallel.stream_map",
         [executor_slot = input_slots[0].UnsafeToSlot<ExecutorPtr>(),
          input_stream_slot = input_slots[1].UnsafeToSlot<StreamPtr>(),
-         functor_slot = input_slots[2].UnsafeToSlot<DataSlice>(),
+         functor_slot = input_slots[2],
          return_value_qtype = output_slot.GetType()->value_qtype(),
          output_slot = output_slot.UnsafeToSlot<StreamPtr>()](
             arolla::EvaluationContext* /*ctx*/, arolla::FramePtr frame) {
-          frame.Set(output_slot,
-                    StreamMap(frame.Get(executor_slot),
-                              frame.Get(input_stream_slot), return_value_qtype,
-                              MakeStreamMapFunctor(frame.Get(functor_slot),
-                                                   return_value_qtype)));
+          frame.Set(
+              output_slot,
+              StreamMap(
+                  frame.Get(executor_slot), frame.Get(input_stream_slot),
+                  return_value_qtype,
+                  MakeStreamMapFunctor(
+                      arolla::TypedValue::FromSlot(functor_slot, frame),
+                      return_value_qtype)));
         });
   }
 };
@@ -649,7 +654,8 @@ class StreamMapOp final : public arolla::QExprOperator {
 }  // namespace
 
 // stream_map(
-//     EXECUTOR, STREAM[S], DATA_SLICE, T, NON_DETERMINISTIC) -> STREAM[T]
+//     EXECUTOR, STREAM[S], DATA_SLICE | BOUND_FUNCTOR, T,
+//     NON_DETERMINISTIC) -> STREAM[T]
 absl::StatusOr<arolla::OperatorPtr> StreamMapOperatorFamily::DoGetOperator(
     absl::Span<const arolla::QTypePtr> input_types,
     arolla::QTypePtr output_type) const {
@@ -662,7 +668,7 @@ absl::StatusOr<arolla::OperatorPtr> StreamMapOperatorFamily::DoGetOperator(
   if (!IsStreamQType(input_types[1])) {
     return absl::InvalidArgumentError("the second argument must be a stream");
   }
-  if (input_types[2] != arolla::GetQType<DataSlice>()) {
+  if (!IsFunctorOrBoundFunctorQType(input_types[2])) {
     return absl::InvalidArgumentError("the third argument must be a functor");
   }
   // The fourth argument is used for type inference and can be anything, so we
@@ -687,16 +693,18 @@ class StreamMapUnorderedOp final : public arolla::QExprOperator {
         "koda_internal.parallel.stream_map_unordered",
         [executor_slot = input_slots[0].UnsafeToSlot<ExecutorPtr>(),
          input_stream_slot = input_slots[1].UnsafeToSlot<StreamPtr>(),
-         functor_slot = input_slots[2].UnsafeToSlot<DataSlice>(),
+         functor_slot = input_slots[2],
          return_value_qtype = output_slot.GetType()->value_qtype(),
          output_slot = output_slot.UnsafeToSlot<StreamPtr>()](
             arolla::EvaluationContext* /*ctx*/, arolla::FramePtr frame) {
-          frame.Set(output_slot,
-                    StreamMapUnordered(
-                        frame.Get(executor_slot), frame.Get(input_stream_slot),
-                        return_value_qtype,
-                        MakeStreamMapFunctor(frame.Get(functor_slot),
-                                             return_value_qtype)));
+          frame.Set(
+              output_slot,
+              StreamMapUnordered(
+                  frame.Get(executor_slot), frame.Get(input_stream_slot),
+                  return_value_qtype,
+                  MakeStreamMapFunctor(
+                      arolla::TypedValue::FromSlot(functor_slot, frame),
+                      return_value_qtype)));
         });
   }
 };
@@ -704,7 +712,8 @@ class StreamMapUnorderedOp final : public arolla::QExprOperator {
 }  // namespace
 
 // stream_map_unordered(
-//     EXECUTOR, STREAM[S], DATA_SLICE, T, NON_DETERMINISTIC) -> STREAM[T]
+//     EXECUTOR, STREAM[S], DATA_SLICE | BOUND_FUNCTOR, T,
+//     NON_DETERMINISTIC) -> STREAM[T]
 absl::StatusOr<arolla::OperatorPtr>
 StreamMapUnorderedOperatorFamily::DoGetOperator(
     absl::Span<const arolla::QTypePtr> input_types,
@@ -718,7 +727,7 @@ StreamMapUnorderedOperatorFamily::DoGetOperator(
   if (!IsStreamQType(input_types[1])) {
     return absl::InvalidArgumentError("the second argument must be a stream");
   }
-  if (input_types[2] != arolla::GetQType<DataSlice>()) {
+  if (!IsFunctorOrBoundFunctorQType(input_types[2])) {
     return absl::InvalidArgumentError("the third argument must be a functor");
   }
   // The fourth argument is used for type inference and can be anything, so we

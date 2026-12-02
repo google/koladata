@@ -172,6 +172,36 @@ class KodaInternalParallelStreamMapUnorderedTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, r'\[CANCELLED\].*Boom!'):
       res.read_all(timeout=None)
 
+  def test_bound_functor(self):
+    fn = functor_factories.trace_py_fn(lambda a, b, x: a * x + b)
+    bound_fn = kde_internal.functor.make_bound_functor(fn, ds(2), ds(3))
+    res = kde_internal.parallel.stream_map_unordered(
+        default_executor, stream_make(1, 5, 10), bound_fn
+    ).eval()
+    self.assertEqual(res.qtype, STREAM_OF_DATA_SLICE)
+    self.assertCountEqual(res.read_all(timeout=None), [5, 13, 23])
+
+    # 0 prefix args.
+    bound_zero = kde_internal.functor.make_bound_functor(expr_fn(2 * I.self))
+    res_zero = kde_internal.parallel.stream_map_unordered(
+        default_executor, stream_make(1, 5), bound_zero
+    ).eval()
+    self.assertCountEqual(res_zero.read_all(timeout=None), [2, 10])
+
+    # Error propagation when calling a bound functor fails.
+    bad_bound = kde_internal.functor.make_bound_functor(
+        expr_fn(I.self), ds(1)
+    )
+    res_bad = kde_internal.parallel.stream_map_unordered(
+        default_executor, stream_make(1), bad_bound
+    ).eval()
+    with self.assertRaisesRegex(ValueError, 'too many positional arguments'):
+      res_bad.read_all(timeout=None)
+
+    # Public kd.streams.map_unordered rejects internal bound functors.
+    with self.assertRaisesRegex(ValueError, 'expected DATA_SLICE, got fn:'):
+      _ = kde_operators.kde.streams.map_unordered(stream_make(1), bound_fn)
+
   def test_non_determinism(self):
     stream_1, stream_2 = expr_eval.eval(
         (

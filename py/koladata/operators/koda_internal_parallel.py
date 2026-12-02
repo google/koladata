@@ -953,7 +953,7 @@ def stream_string_from_json(executor, stream, field_to_extract):
     qtype_constraints=[
         qtype_utils.expect_executor(P.executor),
         qtype_utils.expect_stream(P.stream),
-        qtype_utils.expect_data_slice(P.fn),
+        qtype_utils.expect_functor_or_bound_functor(P.fn),
     ],
     qtype_inference_expr=get_stream_qtype(P.value_type_as),
     deterministic=False,
@@ -984,7 +984,7 @@ def stream_map(executor, stream, fn, *, value_type_as=data_slice.DataSlice):
     qtype_constraints=[
         qtype_utils.expect_executor(P.executor),
         qtype_utils.expect_stream(P.stream),
-        qtype_utils.expect_data_slice(P.fn),
+        qtype_utils.expect_functor_or_bound_functor(P.fn),
     ],
     qtype_inference_expr=get_stream_qtype(P.value_type_as),
     deterministic=False,
@@ -3281,48 +3281,45 @@ def _parallel_stream_for(
   )
 
 
-def _create_pointwise_invoke_fn_template():
-  """Creates a functor template calling a functor at a given index.
+def _create_pointwise_invoke_fn():
+  """Creates a functor calling a functor at a given index.
 
-  Before calling the resulting functor, one needs to add four variables to it:
-  - `fn` should evaluate to a flat (1D) slice of functors in a parallel version
-    (taking and returning futures to DataSlices).
-  - `args` should evaluate to a tuple of flat (1D) slices (positional
-    arguments).
-  - `kwargs` should evaluate to a namedtuple of flat (1D) slices (keyword
-    arguments).
-  - `executor` should evaluate to the executor to use for converting DataItem
-    to DataSlice at the end (see Returns section for details).
+  The resulting functor takes 5 positional-only arguments:
+  - `executor`: the executor to use for converting DataItem to DataSlice at the
+    end (see Returns section for details).
+  - `fn`: a flat (1D) slice of functors in a parallel version (taking and
+    returning futures to DataSlices).
+  - `args`: a tuple of flat (1D) slices (positional arguments).
+  - `kwargs`: a namedtuple of flat (1D) slices (keyword arguments).
+  - `idx`: a DataItem index into `fn`, `args`, and `kwargs`.
 
   `fn` and the items of `args` and `kwargs` must have the same size.
 
   Returns:
-    A functor that takes a single positional argument `idx`, which is expected
-    to be a DataItem, calls `fn[idx]` passing it futures containing `arg[idx]`
-    for arg in `args` and `k=v[idx]` for k, v in the items of `kwargs`, takes
-    the result which is expected to be a future to a DataItem, and returns
-    a future to a 1D DataSlice with that item and size 1.
+    A functor that calls `fn[idx]` passing it futures containing `arg[idx]` for
+    arg in `args` and `k=v[idx]` for k, v in the items of `kwargs`, takes the
+    result which is expected to be a future to a DataItem, and returns a stream
+    with a 1D DataSlice of size 1 holding that item.
   """
   kind_enum = signature_utils.ParameterKind
-  V = input_container.InputContainer('V')  # pylint: disable=invalid-name
   I = input_container.InputContainer('I')  # pylint: disable=invalid-name
   # Note that "fn" is expected to be a "transformed to parallel" functor, so
   # its inputs must be futures and it returns a future.
-  fn = slices.take(V.fn, I.idx)
-  args = M.core.map_tuple(slices.take, V.args, I.idx)
+  fn = slices.take(I.fn, I.idx)
+  args = M.core.map_tuple(slices.take, I.args, I.idx)
   args = M.core.map_tuple(as_future, args)
-  kwargs = M.derived_qtype.upcast(M.qtype.qtype_of(V.kwargs), V.kwargs)
+  kwargs = M.derived_qtype.upcast(M.qtype.qtype_of(I.kwargs), I.kwargs)
   kwargs = M.core.map_tuple(slices.take, kwargs, I.idx)
   kwargs = M.core.map_tuple(as_future, kwargs)
   kwargs = M.core.apply_varargs(
       M.namedtuple.make,
-      M.qtype.get_field_names(M.qtype.qtype_of(V.kwargs)),
+      M.qtype.get_field_names(M.qtype.qtype_of(I.kwargs)),
       kwargs,
   )
   res = arolla.abc.bind_op(
       functor.call,
       fn,
-      args=M.core.concat_tuples(M.core.make_tuple(V.executor), args),
+      args=M.core.concat_tuples(M.core.make_tuple(I.executor), args),
       return_type_as=as_future(None),
       kwargs=kwargs,
       **optools.unified_non_deterministic_kwarg(),
@@ -3337,32 +3334,21 @@ def _create_pointwise_invoke_fn_template():
     )
     return res.repeat(1)
 
-  res = async_eval(V.executor, _verify_data_item_and_make_1d, res)
+  res = async_eval(I.executor, _verify_data_item_and_make_1d, res)
   res = stream_from_future(res)
   return py_functors_base_py_ext.create_functor(
       introspection.pack_expr(res),
       signature_utils.signature([
+          signature_utils.parameter('executor', kind_enum.POSITIONAL_ONLY),
+          signature_utils.parameter('fn', kind_enum.POSITIONAL_ONLY),
+          signature_utils.parameter('args', kind_enum.POSITIONAL_ONLY),
+          signature_utils.parameter('kwargs', kind_enum.POSITIONAL_ONLY),
           signature_utils.parameter('idx', kind_enum.POSITIONAL_ONLY),
       ]),
-      fn=_NONE,
-      args=_NONE,
-      kwargs=_NONE,
-      executor=_NONE,
   )
 
 
-_POINTWISE_INVOKE_FN_TEMPLATE = _create_pointwise_invoke_fn_template()
-
-
-def _create_pointwise_invoke_fn(executor, fn, args, kwargs):
-  """Returns an expression creating functor from _POINTWISE_INVOKE_FN_TEMPLATE."""
-  return core.clone(
-      _POINTWISE_INVOKE_FN_TEMPLATE,
-      executor=koda_internal_functor.pack_as_literal(executor),
-      fn=koda_internal_functor.pack_as_literal(fn),
-      args=koda_internal_functor.pack_as_literal(args),
-      kwargs=koda_internal_functor.pack_as_literal(kwargs),
-  )
+_POINTWISE_INVOKE_FN = _create_pointwise_invoke_fn()
 
 
 @optools.as_lambda_operator(
@@ -3410,8 +3396,8 @@ def _internal_parallel_stream_map(
   kwargs = M.derived_qtype.downcast(M.qtype.qtype_of(kwargs), kwargs_tuple)
   indices = slices.index(mask_to_call.flatten()).select_present()
   indices_stream = stream_from_1d_slice(indices)
-  invoke_fn = _create_pointwise_invoke_fn(
-      executor, transformed_fns, args, kwargs
+  invoke_fn = koda_internal_functor.make_bound_functor(
+      _POINTWISE_INVOKE_FN, executor, transformed_fns, args, kwargs
   )
   res_stream = stream_chain_from_stream(
       stream_map(

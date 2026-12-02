@@ -961,6 +961,24 @@ class KodaInternalParallelTransformTest(absltest.TestCase):
     self.assertIn('call.py', tb_str)
     self.assertIn('switch.py', tb_str)
 
+  def test_map_no_recompilation(self):
+    fn = user_facing_kd.fn(lambda x, y: x + y)
+    outer = user_facing_kd.fn(lambda a, b: user_facing_kd.functor.map(fn, a, b))
+    testing.assert_equal(
+        user_facing_kd.parallel.call_multithreaded(
+            outer, ds([1, 2]), ds([3, 4]), max_threads=2
+        ),
+        ds([4, 6]),
+    )
+    before = expr_eval.get_compilation_cache_stats().misses
+    testing.assert_equal(
+        user_facing_kd.parallel.call_multithreaded(
+            outer, ds([10, 20, 30]), ds([1, 2, 3]), max_threads=2
+        ),
+        ds([11, 22, 33]),
+    )
+    self.assertEqual(expr_eval.get_compilation_cache_stats().misses, before)
+
   def test_qtype_signatures(self):
     parallel_transform_config_qtype = expr_eval.eval(
         kde_internal.parallel.get_transform_config_qtype()
