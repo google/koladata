@@ -1150,6 +1150,28 @@ class KodaInternalParallelTransformTest(absltest.TestCase):
     )
     self.assertEqual(expr_eval.get_compilation_cache_stats().misses, before)
 
+  def test_reduce_no_recompilation(self):
+    add_fn = user_facing_kd.fn(lambda acc, x: acc + x)
+    reduce_fn = user_facing_kd.fn(
+        lambda items, init: user_facing_kd.functor.reduce(add_fn, items, init)
+    )
+    items_1 = user_facing_kd.iterables.make(1, 2, 3)
+    items_2 = user_facing_kd.iterables.make(10, 20)
+    testing.assert_equal(
+        user_facing_kd.parallel.call_multithreaded(
+            reduce_fn, items_1, ds(0), max_threads=2
+        ),
+        ds(6),
+    )
+    before = expr_eval.get_compilation_cache_stats().misses
+    testing.assert_equal(
+        user_facing_kd.parallel.call_multithreaded(
+            reduce_fn, items_2, ds(5), max_threads=2
+        ),
+        ds(35),
+    )
+    self.assertEqual(expr_eval.get_compilation_cache_stats().misses, before)
+
   def test_qtype_signatures(self):
     parallel_transform_config_qtype = expr_eval.eval(
         kde_internal.parallel.get_transform_config_qtype()

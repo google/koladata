@@ -180,6 +180,54 @@ class KodaInternalParallelStreamReduceTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, re.escape('[CANCELLED]')):
       res.read_all(timeout=None)
 
+  def test_bound_functor(self):
+    fn = functor_factories.trace_py_fn(
+        lambda scale, acc, item: acc + item * scale
+    )
+    bound_fn = kde_internal.functor.make_bound_functor(fn, ds(10))
+    res = kde_internal.parallel.stream_reduce(
+        default_executor, bound_fn, stream_make(1, 2, 3), initial_value=ds(5)
+    ).eval()
+    self.assertEqual(res.read_all(timeout=1), [65])
+
+    # 0 prefix args.
+    bound_zero = kde_internal.functor.make_bound_functor(
+        functor_factories.trace_py_fn(lambda acc, item: acc + item)
+    )
+    res_zero = kde_internal.parallel.stream_reduce(
+        default_executor, bound_zero, stream_make(1, 2, 3), initial_value=ds(0)
+    ).eval()
+    self.assertEqual(res_zero.read_all(timeout=1), [6])
+
+    # Non-DataSlice prefix arg (INT32).
+    int_fn = functor_factories.trace_py_fn(
+        lambda scale, acc, item: M.math.add(acc, M.math.multiply(item, scale))
+    )
+    bound_int = kde_internal.functor.make_bound_functor(int_fn, i32(10))
+    res_int = kde_internal.parallel.stream_reduce(
+        default_executor,
+        bound_int,
+        stream_make(i32(1), i32(2)),
+        initial_value=i32(5),
+    ).eval()
+    self.assertEqual(res_int.read_all(timeout=1), [i32(35)])
+
+    # Error propagation when calling a bound functor fails.
+    bad_bound = kde_internal.functor.make_bound_functor(
+        functor_factories.expr_fn(I.self), ds(1)
+    )
+    res_bad = kde_internal.parallel.stream_reduce(
+        default_executor, bad_bound, stream_make(1), initial_value=ds(0)
+    ).eval()
+    with self.assertRaisesRegex(ValueError, 'too many positional arguments'):
+      res_bad.read_all(timeout=1)
+
+    # Public kd.streams.reduce rejects internal bound functors.
+    with self.assertRaisesRegex(ValueError, 'expected DATA_SLICE, got fn:'):
+      _ = kde_operators.kde.streams.reduce(
+          bound_fn, stream_make(1), initial_value=ds(0)
+      )
+
   def test_non_determinism(self):
     stream_1, stream_2 = expr_eval.eval(
         (

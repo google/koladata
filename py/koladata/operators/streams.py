@@ -395,6 +395,7 @@ def flat_map_interleaved(
 @optools.as_lambda_operator(
     'kd.streams.reduce',
     qtype_constraints=[
+        qtype_utils.expect_data_slice(P.fn),
         qtype_utils.expect_executor_or_unspecified(P.executor),
     ],
 )

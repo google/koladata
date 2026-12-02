@@ -971,7 +971,6 @@ py_library(
     srcs = ["koda_internal_parallel.py"],
     deps = [
         ":assertion",
-        ":core",
         ":functor",
         ":iterables",
         ":jagged_shape",

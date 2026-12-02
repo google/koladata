@@ -21,7 +21,6 @@ from koladata.expr import input_container
 from koladata.expr import introspection
 from koladata.expr import view
 from koladata.operators import assertion
-from koladata.operators import core
 from koladata.operators import functor
 from koladata.operators import iterables
 from koladata.operators import jagged_shape as jagged_shape_ops
@@ -55,8 +54,6 @@ get_eager_executor = arolla.abc.lookup_operator(
 EXECUTOR = M.qtype.qtype_of(get_eager_executor())
 
 EMPTY_TUPLE = arolla.make_tuple_qtype()
-
-_NONE = py_boxing.as_qvalue(None)
 
 
 def _replace_non_deterministic_leaf_with_param(expr):
@@ -1552,7 +1549,7 @@ def stream_flat_map_interleaved(
     'koda_internal.parallel.stream_reduce',
     qtype_constraints=[
         qtype_utils.expect_executor(P.executor),
-        qtype_utils.expect_data_slice(P.fn),
+        qtype_utils.expect_functor_or_bound_functor(P.fn),
         qtype_utils.expect_stream(P.stream),
     ],
     qtype_inference_expr=get_stream_qtype(P.initial_value),
@@ -2747,21 +2744,22 @@ def _parallel_stream_flat_map_interleaved(
 def _create_second_argument_as_parallel_wrapping_fn():
   """Creates a functor wrapping second argument in as_parallel before forwarding."""
   kind_enum = signature_utils.ParameterKind
-  V = input_container.InputContainer('V')  # pylint: disable=invalid-name
   I = input_container.InputContainer('I')  # pylint: disable=invalid-name
   return py_functors_base_py_ext.create_functor(
       introspection.pack_expr(
-          V.fn(
-              V.executor, I.x, as_parallel(I.y), return_type_as=V.return_type_as
+          I.fn(
+              I.executor, I.x, as_parallel(I.y), return_type_as=I.return_type_as
           )
       ),
       signature_utils.signature([
+          signature_utils.parameter('executor', kind_enum.POSITIONAL_ONLY),
+          signature_utils.parameter('fn', kind_enum.POSITIONAL_ONLY),
+          signature_utils.parameter(
+              'return_type_as', kind_enum.POSITIONAL_ONLY
+          ),
           signature_utils.parameter('x', kind_enum.POSITIONAL_ONLY),
           signature_utils.parameter('y', kind_enum.POSITIONAL_ONLY),
       ]),
-      fn=_NONE,
-      executor=_NONE,
-      return_type_as=_NONE,
   )
 
 
@@ -2782,11 +2780,11 @@ _SECOND_ARGUMENT_AS_PARALLEL_WRAPPING_FN = (
 )
 def _parallel_stream_reduce(executor, transformed_fn, items, initial_value):
   """The parallel version of functor.reduce."""
-  wrapped_fn = core.clone(
+  wrapped_fn = koda_internal_functor.make_bound_functor(
       _SECOND_ARGUMENT_AS_PARALLEL_WRAPPING_FN,
-      fn=koda_internal_functor.pack_as_literal(transformed_fn),
-      executor=koda_internal_functor.pack_as_literal(executor),
-      return_type_as=koda_internal_functor.pack_as_literal(initial_value),
+      executor,
+      transformed_fn,
+      initial_value,
   )
   return unwrap_future_to_parallel(
       future_from_single_value_stream(

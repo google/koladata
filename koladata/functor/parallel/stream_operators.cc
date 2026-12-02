@@ -751,17 +751,18 @@ class StreamReduceOp final : public arolla::QExprOperator {
     return MakeBoundOperator<~KodaOperatorWrapperFlags::kWrapError>(
         "koda_internal.parallel.stream_reduce",
         [executor_slot = input_slots[0].UnsafeToSlot<ExecutorPtr>(),
-         functor_slot = input_slots[1].UnsafeToSlot<DataSlice>(),
+         functor_slot = input_slots[1],
          input_stream_slot = input_slots[2].UnsafeToSlot<StreamPtr>(),
          initial_value_slot = input_slots[3],
          output_slot = output_slot.UnsafeToSlot<StreamPtr>()](
             arolla::EvaluationContext* /*ctx*/, arolla::FramePtr frame) {
           auto functor =
-              [functor_ds = frame.Get(functor_slot)](
+              [fn = arolla::TypedValue::FromSlot(functor_slot, frame)](
                   arolla::TypedRef value,
                   arolla::TypedRef item) -> absl::StatusOr<arolla::TypedValue> {
             auto return_value =
-                CallFunctorWithCompilationCache(functor_ds, {value, item}, {});
+                CallBoundFunctorWithCompilationCache(fn.AsRef(), {value, item},
+                                                     {});
             if (return_value.ok() &&
                 return_value->GetType() != value.GetType()) {
               return absl::InvalidArgumentError(absl::StrFormat(
@@ -784,7 +785,8 @@ class StreamReduceOp final : public arolla::QExprOperator {
 }  // namespace
 
 // stream_reduce(
-//     EXECUTOR, DATA_SLICE, STREAM[S], T, NON_DETERMINISTIC) -> STREAM[T]
+//     EXECUTOR, DATA_SLICE | BOUND_FUNCTOR, STREAM[S], T, NON_DETERMINISTIC
+// ) -> STREAM[T]
 absl::StatusOr<arolla::OperatorPtr> StreamReduceOperatorFamily::DoGetOperator(
     absl::Span<const arolla::QTypePtr> input_types,
     arolla::QTypePtr output_type) const {
@@ -797,7 +799,7 @@ absl::StatusOr<arolla::OperatorPtr> StreamReduceOperatorFamily::DoGetOperator(
   if (input_types[0] != arolla::GetQType<ExecutorPtr>()) {
     return absl::InvalidArgumentError("the first argument must be an executor");
   }
-  if (input_types[1] != arolla::GetQType<DataSlice>()) {
+  if (!IsFunctorOrBoundFunctorQType(input_types[1])) {
     return absl::InvalidArgumentError("the second argument must be a functor");
   }
   if (!IsStreamQType(input_types[2])) {
