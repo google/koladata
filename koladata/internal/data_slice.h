@@ -397,8 +397,10 @@ class NonIntersectingIdsChecker {
       return false;
     }
     for (size_t i = 0; i < bitmap_size_; ++i) {
-      arolla::bitmap::Word word = arolla::bitmap::GetWordWithOffset(
-          array.bitmap, i, array.bitmap_bit_offset);
+      arolla::bitmap::Word word = arolla::bitmap::MaskTailBits(
+          arolla::bitmap::GetWordWithOffset(array.bitmap, i,
+                                            array.bitmap_bit_offset),
+          static_cast<int64_t>(size_ - i * arolla::bitmap::kWordBitCount));
       if (present_ids_[i] & word) {
         return false;
       }

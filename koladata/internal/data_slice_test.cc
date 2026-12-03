@@ -470,6 +470,11 @@ TEST(DataSliceImpl, IntersectingIdsCheck) {
   values_3 = CreateDenseArray<int64_t>({1, std::nullopt, std::nullopt});
   EXPECT_FALSE(
       data_slice_impl::VerifyNonIntersectingIds(values_1, values_2, values_3));
+
+  // Sliced arrays whose unused trailing bitmap bits overlap are still disjoint.
+  auto sliced_1 = CreateDenseArray<int>({1, std::nullopt, 99}).Slice(0, 2);
+  auto sliced_2 = CreateDenseArray<float>({std::nullopt, 2., 88.}).Slice(0, 2);
+  EXPECT_TRUE(data_slice_impl::VerifyNonIntersectingIds(sliced_1, sliced_2));
 }
 
 
