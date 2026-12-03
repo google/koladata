@@ -70,6 +70,11 @@ using internal::ObjectId;
 
 constexpr absl::string_view kItemIdNotSupportedError =
     "ITEMID schema is not supported in to_py conversion";
+constexpr absl::string_view kSchemaNotSupportedError =
+    "schema is not supported in to_py conversion";
+constexpr absl::string_view kUnsupportedDictKeyError =
+    "dict keys cannot be entities, lists, dicts, or schemas in to_py "
+    "conversion";
 
 absl::StatusOr<PyObjectPtr> WrapDataSliceWithErrorCheck(DataSlice&& ds) {
   PyObjectPtr result = PyObjectPtr::Own(WrapPyDataSlice(std::move(ds)));
@@ -181,14 +186,13 @@ class ToPyVisitor : public internal::AbstractVisitor {
                  : FindAndStoreClassResult::kUnspecifiedClass;
     }
 
+    DCHECK_NE(transition_key->type, TransitionType::kDictKey);
     absl::string_view attr_name;
     if (transition_key->type == TransitionType::kAttributeName) {
       DCHECK(transition_key->value.holds_value<arolla::Text>());
       attr_name = transition_key->value.value<arolla::Text>().view();
     } else if (transition_key->type == TransitionType::kListItem) {
       attr_name = schema::kListItemsSchemaAttr;
-    } else if (transition_key->type == TransitionType::kDictKey) {
-      attr_name = schema::kDictKeysSchemaAttr;
     } else if (transition_key->type == TransitionType::kDictValue) {
       if (transition_key->value.holds_value<arolla::Text>()) {
         attr_name = transition_key->value.value<arolla::Text>().view();
@@ -244,11 +248,18 @@ class ToPyVisitor : public internal::AbstractVisitor {
       const std::optional<TransitionKey>& transition_key,
       const DataItem& parent_token) final {
     arolla::python::YieldPyGIL();
-    if (transition_key.has_value() &&
-        transition_key->type == TransitionType::kSchemaAttributeName &&
-        schema == schema::kObject) {
-      // The `ds` is schema_metadata for `parent_token`.
-      return DataSliceImpl::CreateEmptyAndUnknownType(ds.size());
+    if (transition_key.has_value()) {
+      if (transition_key->type == TransitionType::kSchemaAttributeName &&
+          schema == schema::kObject) {
+        // The `ds` is schema_metadata for `parent_token`.
+        return DataSliceImpl::CreateEmptyAndUnknownType(ds.size());
+      }
+      if (transition_key->type == TransitionType::kDictKey) {
+        if (schema.is_itemid_schema()) {
+          return absl::InvalidArgumentError(kItemIdNotSupportedError);
+        }
+        return absl::InvalidArgumentError(kUnsupportedDictKeyError);
+      }
     }
     ASSIGN_OR_RETURN(const bool as_data_item, IsAsDataItemSchema(schema));
     return internal::SameTokenForObjectsIf(
@@ -420,13 +431,6 @@ class ToPyVisitor : public internal::AbstractVisitor {
 
     // If the target is a dict, we set the items in the dict.
     if (is_dict_target) {
-      const bool has_key_class = HasConcreteType(dict_keys_class);
-      DataItem key_schema;
-      if (!has_key_class) {
-        ASSIGN_OR_RETURN(key_schema, db_->GetImpl().GetSchemaAttr(
-                                         schema, schema::kDictKeysSchemaAttr,
-                                         fallback_span_));
-      }
       // If the dict was not created yet, we create it. The reference stays
       // valid, because no entries are added to `converted_object_cache_` below.
       PyObjectPtr& result = converted_object_cache_[dict_id].obj;
@@ -446,22 +450,23 @@ class ToPyVisitor : public internal::AbstractVisitor {
             absl::StatusCode::kInternal, "output class class is not a dict");
       }
 
-      for (size_t item_i = 0; item_i < keys.size(); ++item_i) {
-        const DataItem key = keys[item_i];
-        PyObjectPtr py_key;
-        if (has_key_class) {
-          // If a key class is specified, we convert the key to a Python object.
-          // TODO: we can reconsider this behavior and only support
-          // primitive keys.
-          ASSIGN_OR_RETURN(py_key, GetConvertedPyObjectOrCreatePrimitive(
-                                       key, dict_keys_class));
-        } else {
-          // When no key class is specified, if dict keys are objects, we keep
-          // them as DataItems (without a DataBag), because list/dict/dataclass
-          // object keys are not hashable in Python.
-          ASSIGN_OR_RETURN(
-              py_key, PyObjectFromDataItem(key, key_schema, /*db=*/nullptr));
+      // DType keys under OBJECT schema are filtered out before PrevisitSlice,
+      // so reject them here (checking IsAllMissing handles SubSlice retaining
+      // empty variant arrays from sibling dicts in the same batch).
+      RETURN_IF_ERROR(keys.VisitValues([&](const auto& array) -> absl::Status {
+        using T = typename std::decay_t<decltype(array)>::base_type;
+        if constexpr (std::is_same_v<T, schema::DType>) {
+          if (!array.IsAllMissing()) {
+            return absl::InvalidArgumentError(kUnsupportedDictKeyError);
+          }
         }
+        return absl::OkStatus();
+      }));
+
+      for (size_t item_i = 0; item_i < keys.size(); ++item_i) {
+        ASSIGN_OR_RETURN(PyObjectPtr py_key,
+                         GetConvertedPyObjectOrCreatePrimitive(
+                             keys[item_i], dict_keys_class));
         ASSIGN_OR_RETURN(PyObjectPtr py_value,
                          GetConvertedPyObjectOrCreatePrimitive(
                              values[item_i], dict_values_class));
@@ -787,8 +792,7 @@ class ToPyVisitor : public internal::AbstractVisitor {
       return PyObjectPtr::NewRef(obj);
     }
     if (item.is_schema()) {
-      return absl::InvalidArgumentError(
-          "schema is not supported in to_py conversion");
+      return absl::InvalidArgumentError(kSchemaNotSupportedError);
     }
 
     return absl::InvalidArgumentError(
@@ -816,8 +820,7 @@ class ToPyVisitor : public internal::AbstractVisitor {
       return target_class;
     }
     if (item.is_schema()) {
-      return absl::InvalidArgumentError(
-          "schema is not supported in to_py conversion");
+      return absl::InvalidArgumentError(kSchemaNotSupportedError);
     }
     if (return_none_if_not_found) {
       return Py_None;

@@ -248,23 +248,6 @@ class ToPyTest(parameterized.TestCase):
     self.assertEqual(converted.items[1].c, 3)
     self.assertEqual(converted.mapping['k'].e, 4)
 
-  def test_output_class_any_field_dict_with_object_keys(self):
-    @dataclasses.dataclass
-    class ObjWithAnyDict:
-      untyped_dict: Any
-      any_key_dict: dict[Any, str]
-
-    k1 = fns.obj(a=1, b='x')
-    k2 = fns.new(a=2, b='y')
-    root = fns.new(
-        untyped_dict=fns.dict(k1, 'v1'),
-        any_key_dict=fns.dict(k2, 'v2'),
-    )
-
-    converted = py_conversions.to_py(root, output_class=ObjWithAnyDict)
-    self.assertEqual(converted.untyped_dict, {k1.no_bag(): 'v1'})
-    self.assertEqual(converted.any_key_dict, {k2.no_bag(): 'v2'})
-
   def test_output_class_any_field_special_values(self):
     @dataclasses.dataclass
     class ObjWithAnySpecials:
@@ -305,11 +288,6 @@ class ToPyTest(parameterized.TestCase):
         ValueError, 'ITEMID schema is not supported in to_py conversion'
     ):
       _ = py_conversions.to_py(itemid, output_class=cls)
-    k = fns.obj(a=1)
-    self.assertEqual(
-        py_conversions.to_py(fns.dict(k, 'v'), output_class=cls),
-        {k.no_bag(): 'v'},
-    )
     no_bag_obj = fns.obj(a=1).no_bag()
     testing.assert_equal(
         py_conversions.to_py(no_bag_obj, output_class=cls), no_bag_obj
@@ -492,58 +470,23 @@ class ToPyTest(parameterized.TestCase):
     self.assertEqual(converted, root_obj)
     self.assertEqual(root_obj, converted)
 
-  def test_output_class_dict_keys(self):
-    root = mutable_obj()
-    root.obj_dict_keys = fns.dict()
-    root.obj_dict_keys[fns.obj(a=1, b='x')] = 'c'
-
-    o1 = Obj1(a=1, b='x')
-
+  def test_output_class_dict_with_entity_keys_fails(self):
     @dataclasses.dataclass
     class ObjWithDict:
       obj_dict_keys: dict[Obj1, str]
 
-    root_obj = ObjWithDict(obj_dict_keys={o1: 'c'})
-
-    converted = py_conversions.to_py(
-        root, max_depth=5, output_class=root_obj.__class__
-    )
-    self.assertIs(converted.__class__, root_obj.__class__)
-    self.assertIs(
-        list(converted.obj_dict_keys.keys())[0].__class__, o1.__class__
-    )
-
-    self.assertEqual(converted, root_obj)
-    self.assertEqual(root_obj, converted)
-
-  def test_output_class_dict(self):
-
-    root = fns.obj(
-        obj_dict_values=fns.dict({'c': fns.obj(a=1, b='x')}),
-        obj_dict_keys=fns.dict(fns.obj(a=2, b='y'), 'c'),
-    )
-
-    o1 = Obj1(a=1, b='x')
-    o2 = Obj1(a=2, b='y')
-
-    @dataclasses.dataclass
-    class ObjWithDict:
-      obj_dict_values: dict[str, Obj1]
-      obj_dict_keys: dict[Obj1, str]
-
-    root_obj = ObjWithDict(obj_dict_values={'c': o1}, obj_dict_keys={o2: 'c'})
-
-    converted = py_conversions.to_py(
-        root, max_depth=5, output_class=root_obj.__class__
-    )
-    self.assertIs(converted.__class__, root_obj.__class__)
-    self.assertIs(converted.obj_dict_values['c'].__class__, o1.__class__)
-    self.assertIs(
-        list(converted.obj_dict_keys.keys())[0].__class__, o1.__class__
-    )
-
-    self.assertEqual(converted, root_obj)
-    self.assertEqual(root_obj, converted)
+    for name, key in (
+        ('object', fns.obj(a=1, b='x')),
+        ('entity', fns.new(a=1, b='x')),
+    ):
+      with self.subTest(name):
+        root = fns.obj(obj_dict_keys=fns.dict(key, 'c'))
+        with self.assertRaisesRegex(
+            ValueError,
+            'dict keys cannot be entities, lists, dicts, or schemas in to_py'
+            ' conversion',
+        ):
+          _ = py_conversions.to_py(root, output_class=ObjWithDict)
 
   def test_output_class_for_dict_properly_checked(self):
     data = {'a': 1, 'b': '2'}
@@ -1265,61 +1208,94 @@ class ToPyTest(parameterized.TestCase):
     res = py_conversions.to_py(o, output_class=ObjTwoAttrs)
     self.assertEqual(res, ObjTwoAttrs(a=None, b=1))
 
-  def test_dict_with_obj_keys(self):
-    root = mutable_obj()
-    root.dict_value = fns.dict()
-    k1 = fns.obj(a=1)
-    k2 = fns.list([1, 2])
-    k3 = fns.new(b=2)
-    k4 = fns.dict({'c': 3})
-    root.dict_value[k1] = 1
-    root.dict_value[k2] = 2
-    root.dict_value[k3] = 3
-    root.dict_value[k4] = 4
-    py_obj = py_conversions.to_py(root, max_depth=4)
+  def test_dict_with_unsupported_keys_fails(self):
+    schema = kde.schema.new_schema(a=schema_constants.INT32).eval()
+    expected_error = (
+        'dict keys cannot be entities, lists, dicts, or schemas in to_py'
+        ' conversion'
+    )
+    for name, d in (
+        ('entity_schema', fns.dict(fns.new(a=1, schema=schema), 1)),
+        ('list_schema', fns.dict(fns.list([1, 2]), 1)),
+        ('dict_schema', fns.dict(fns.dict({'c': 3}), 1)),
+        ('nofollow_schema', fns.dict(kd.nofollow(fns.new(a=1)), 1)),
+        ('schema_object', fns.dict(schema, 1)),
+        ('schema_dtype', fns.dict(schema_constants.INT32, 1)),
+        ('object_entity', fns.dict(fns.obj(a=1), 1)),
+        (
+            'object_mixed_with_primitive',
+            fns.dict(
+                ds([1, fns.obj(a=1)]),
+                ds(['a', 'b']),
+                key_schema=schema_constants.OBJECT,
+            ),
+        ),
+        (
+            'object_list',
+            fns.dict(fns.list([1, 2]), 1, key_schema=schema_constants.OBJECT),
+        ),
+        (
+            'object_dict',
+            fns.dict(fns.dict({'c': 3}), 1, key_schema=schema_constants.OBJECT),
+        ),
+        (
+            'object_dtype',
+            fns.dict(
+                kd.schema.cast_to(
+                    schema_constants.INT32, schema_constants.OBJECT
+                ),
+                1,
+            ),
+        ),
+        (
+            'object_mixed_dtype_with_primitive',
+            fns.dict(
+                ds([
+                    1,
+                    kd.schema.cast_to(
+                        schema_constants.INT32, schema_constants.OBJECT
+                    ),
+                ]),
+                ds(['a', 'b']),
+            ),
+        ),
+    ):
+      with self.subTest(name):
+        with self.assertRaisesRegex(ValueError, expected_error):
+          _ = py_conversions.to_py(d, max_depth=-1)
+        with self.assertRaisesRegex(ValueError, expected_error):
+          _ = py_conversions.to_py(d, max_depth=1)
+        with self.assertRaisesRegex(ValueError, expected_error):
+          _ = py_conversions.to_py(d, obj_as_dict=True)
+        with self.assertRaisesRegex(ValueError, expected_error):
+          _ = py_conversions.to_py(d, output_class=Any)
+        with self.assertRaisesRegex(ValueError, expected_error):
+          _ = py_conversions.to_py(d, output_class=dict[Any, Any])
 
-    root_keys = root.dict_value.get_keys()
-    py_obj_keys = ds(list(py_obj.dict_value.keys())).with_bag(root.get_bag())
-    testing.assert_unordered_equal(root_keys, py_obj_keys)
-
-    self.assertEqual(py_obj.dict_value[k1.no_bag()], 1)
+    # Unconverted (max_depth=0) or pruned by output_class does not fail.
+    d = fns.dict(fns.new(a=1), 1)
+    testing.assert_equal(py_conversions.to_py(d, max_depth=0), d)
     self.assertEqual(
-        py_obj.dict_value[
-            kd.schema.unsafe_with_schema(k2.no_bag(), schema_constants.OBJECT)
-        ],
-        2,
+        py_conversions.to_py(fns.new(y=1, d=d), output_class=A), A(y=1)
+    )
+    # Empty dict with entity key schema converts to {}.
+    self.assertEqual(
+        py_conversions.to_py(
+            fns.dict(key_schema=schema, value_schema=schema_constants.INT32)
+        ),
+        {},
+    )
+
+  def test_dict_with_mixed_primitive_object_keys(self):
+    d = fns.dict(
+        ds([1, 'a', mask_constants.present]),
+        ds([10, 20, 30]),
+        key_schema=schema_constants.OBJECT,
     )
     self.assertEqual(
-        py_obj.dict_value[
-            kd.schema.unsafe_with_schema(k3.no_bag(), schema_constants.OBJECT)
-        ],
-        3,
+        py_conversions.to_py(d),
+        {1: 10, 'a': 20, mask_constants.present: 30},
     )
-    self.assertEqual(
-        py_obj.dict_value[
-            kd.schema.unsafe_with_schema(k4.no_bag(), schema_constants.OBJECT)
-        ],
-        4,
-    )
-
-  def test_dict_with_obj_keys_with_schema(self):
-    root = mutable_obj()
-    schema = root.get_bag().new_schema(a=schema_constants.INT32)
-
-    k1 = fns.new(a=1, schema=schema)
-    k2 = fns.new(a=2, schema=schema)
-    root.dict_value = fns.dict(key_schema=k1.get_schema())
-
-    root.dict_value[k1] = 1
-    root.dict_value[k2] = 2
-    py_obj = py_conversions.to_py(root, max_depth=4)
-
-    root_keys = root.dict_value.get_keys()
-    py_obj_keys = ds(list(py_obj.dict_value.keys())).with_bag(root.get_bag())
-    testing.assert_unordered_equal(root_keys, py_obj_keys)
-
-    self.assertEqual(py_obj.dict_value[k1.no_bag()], 1)
-    self.assertEqual(py_obj.dict_value[k2.no_bag()], 2)
 
   def test_dict_with_zero_code_key(self):
     root = fns.obj(**{'a\0b': 1})
@@ -1718,6 +1694,7 @@ class ToPyTest(parameterized.TestCase):
         ('no_bag', a.no_bag()),
         ('slice', ds([a, a])),
         ('list_item', fns.list([a], item_schema=schema_constants.ITEMID)),
+        ('dict_key', fns.dict({a: 1}, key_schema=schema_constants.ITEMID)),
         ('dict_value', fns.dict({1: a}, value_schema=schema_constants.ITEMID)),
         ('entity_attr', fns.new(x=a)),
         ('object_attr', fns.obj(x=a)),
