@@ -18,8 +18,15 @@
 #include <Python.h>
 
 #include "absl/base/nullability.h"
+#include "absl/strings/string_view.h"
 
 namespace koladata::python {
+
+// If set to True on explicit schema metadata, `to_py` returns items of this
+// schema as `DataItem`s instead of recursively converting them to Python
+// objects. Ignored on implicit schemas.
+inline constexpr absl::string_view kMetadataToPyAsDataItemAttr =
+    "__to_py_as_data_item__";
 
 // Implementation of `to_py` method. Returns a new reference to a Python object.
 // In case of error, sets an exception and returns nullptr.

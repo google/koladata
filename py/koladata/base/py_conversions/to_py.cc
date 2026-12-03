@@ -53,6 +53,7 @@
 #include "koladata/internal/op_utils/vectorized_traverser.h"
 #include "koladata/internal/schema_attrs.h"
 #include "koladata/schema_utils.h"
+#include "py/arolla/abc/py_qvalue.h"
 #include "py/arolla/py_utils/py_utils.h"
 #include "py/koladata/base/py_args.h"
 #include "py/koladata/base/py_conversions/dataclasses_util.h"
@@ -160,8 +161,8 @@ class ToPyVisitor : public internal::AbstractVisitor {
   // `classes_by_path_`.
   absl::StatusOr<FindAndStoreClassResult> FindAndStoreClass(
       const DataItem& from_item,
-      const std::optional<TransitionKey>& transition_key,
-      const DataItem& item) {
+      const std::optional<TransitionKey>& transition_key, const DataItem& item,
+      bool skip_class_tracking) {
     if (!output_class_descriptor_.has_value()) {
       return FindAndStoreClassResult::kUnspecifiedClass;
     }
@@ -170,6 +171,9 @@ class ToPyVisitor : public internal::AbstractVisitor {
     if (!transition_key.has_value() ||
         transition_key->type == TransitionType::kSliceItem) {
       // Root case; take the output object as is.
+      if (skip_class_tracking) {
+        return FindAndStoreClassResult::kUnspecifiedClass;
+      }
       converted_object_cache_[object_id].target_class =
           output_class_descriptor_->type;
       return HasConcreteType(output_class_descriptor_)
@@ -214,6 +218,9 @@ class ToPyVisitor : public internal::AbstractVisitor {
     if (!field_type.has_value()) {
       return FindAndStoreClassResult::kIgnored;
     }
+    if (skip_class_tracking) {
+      return FindAndStoreClassResult::kUnspecifiedClass;
+    }
     ConvertedObjectEntry& entry = converted_object_cache_[object_id];
     if (entry.target_class == nullptr) {
       entry.target_class = field_type->type;
@@ -243,9 +250,11 @@ class ToPyVisitor : public internal::AbstractVisitor {
       // The `ds` is schema_metadata for `parent_token`.
       return DataSliceImpl::CreateEmptyAndUnknownType(ds.size());
     }
+    ASSIGN_OR_RETURN(const bool as_data_item, IsAsDataItemSchema(schema));
     return internal::SameTokenForObjectsIf(
         ds, [&](int64_t, const DataItem& item) {
-          return PrevisitItem(parent_token, transition_key, item, schema);
+          return PrevisitItem(parent_token, transition_key, item, schema,
+                              as_data_item);
         });
   }
 
@@ -256,8 +265,12 @@ class ToPyVisitor : public internal::AbstractVisitor {
     const std::optional<TransitionKey> transition_key =
         TransitionKey{.type = TransitionType::kObjectSchema};
     return internal::SameTokenForObjectsIf(
-        objects, [&](int64_t i, const DataItem& object) {
-          return PrevisitItem(token, transition_key, object, schemas[i]);
+        objects,
+        [&](int64_t i, const DataItem& object) -> absl::StatusOr<bool> {
+          const DataItem schema = schemas[i];
+          ASSIGN_OR_RETURN(const bool as_data_item, IsAsDataItemSchema(schema));
+          return PrevisitItem(token, transition_key, object, schema,
+                              as_data_item);
         });
   }
 
@@ -294,6 +307,7 @@ class ToPyVisitor : public internal::AbstractVisitor {
     // during Previsit.
 
     ObjectId list_id = list.value<ObjectId>();
+    RETURN_IF_ERROR(CheckNotAsDataItemObject(list));
 
     // This part can only happen if output_class_descriptor_ is not provided;
     // in that case tuples are not supported, only lists, and
@@ -381,6 +395,7 @@ class ToPyVisitor : public internal::AbstractVisitor {
       return absl::OkStatus();
     }
     ObjectId dict_id = dict.value<ObjectId>();
+    RETURN_IF_ERROR(CheckNotAsDataItemObject(dict));
 
     PyObject* result_class = nullptr;
     if (output_class_descriptor_.has_value()) {
@@ -553,6 +568,7 @@ class ToPyVisitor : public internal::AbstractVisitor {
     if (ShouldNotBeConverted(object)) {
       return absl::OkStatus();
     }
+    RETURN_IF_ERROR(CheckNotAsDataItemObject(object));
     if (!object.is_entity()) {
       absl::string_view item_kind = object.is_list()     ? "a list"
                                     : object.is_dict()   ? "a dict"
@@ -639,6 +655,16 @@ class ToPyVisitor : public internal::AbstractVisitor {
   }
 
  private:
+  absl::Status CacheLeafDataItem(const DataItem& item, const DataItem& schema,
+                                 PyObjectPtr& cached_obj) {
+    if (cached_obj != nullptr) {
+      return absl::OkStatus();
+    }
+    ASSIGN_OR_RETURN(DataSlice ds, DataSlice::Create(item, schema, db_));
+    ASSIGN_OR_RETURN(cached_obj, WrapDataSliceWithErrorCheck(std::move(ds)));
+    return absl::OkStatus();
+  }
+
   // Pre-visiting Entities in order to decide whether we need to create a
   // `dataclass` or keep it as an Entity. The same for `dict` and `list`.
   // Traverser's visits are post-order, so there can be an issue that in case
@@ -657,59 +683,82 @@ class ToPyVisitor : public internal::AbstractVisitor {
   absl::StatusOr<bool> PrevisitItem(
       const DataItem& from_item,
       const std::optional<TransitionKey>& transition_key, const DataItem& item,
-      const DataItem& schema) {
+      const DataItem& schema, bool as_data_item) {
     if (!item.holds_value<ObjectId>()) {
       return true;
     }
 
-    ASSIGN_OR_RETURN(auto result,
-                     FindAndStoreClass(from_item, transition_key, item));
+    const ObjectId& object_id = item.value<ObjectId>();
+    const bool should_not_be_converted = ShouldNotBeConverted(item);
+    const bool skip_class_tracking = should_not_be_converted || as_data_item ||
+                                     IsAsDataItemObject(object_id);
+    ASSIGN_OR_RETURN(auto result, FindAndStoreClass(from_item, transition_key,
+                                                    item, skip_class_tracking));
     if (result == FindAndStoreClassResult::kIgnored) {
       return false;
     }
 
-    const ObjectId& object_id = item.value<ObjectId>();
-    const bool has_converted_obj =
-        LookupConvertedPyObject(object_id) != nullptr;
-    if (ShouldNotBeConverted(item)) {
-      if (!has_converted_obj) {
-        ASSIGN_OR_RETURN(DataSlice ds, DataSlice::Create(item, schema, db_));
-        ASSIGN_OR_RETURN(PyObjectPtr py_obj,
-                         WrapDataSliceWithErrorCheck(std::move(ds)));
-        converted_object_cache_[object_id].obj = std::move(py_obj);
-      }
+    if (should_not_be_converted) {
+      RETURN_IF_ERROR(CacheLeafDataItem(
+          item, schema, converted_object_cache_[object_id].obj));
       // This ItemId will not be further traversed.
+      return false;
+    }
+    if (as_data_item) {
+      ConvertedObjectEntry& entry = converted_object_cache_[object_id];
+      if (entry.obj != nullptr) {
+        if (!arolla::python::IsPyQValueInstance(entry.obj.get()) ||
+            UnsafeDataSliceRef(entry.obj.get()).GetSchemaImpl() != schema) {
+          return MultipleSchemasError(item);
+        }
+        return false;
+      }
+      const bool from_object_schema =
+          transition_key.has_value() &&
+          transition_key->type == TransitionType::kObjectSchema;
+      if (entry.target_class != nullptr && !from_object_schema) {
+        return MultipleSchemasError(item);
+      }
+      RETURN_IF_ERROR(CacheLeafDataItem(item, schema, entry.obj));
+      has_as_data_item_objects_ = true;
       return false;
     }
     if (schema.is_itemid_schema()) {
       return absl::InvalidArgumentError(kItemIdNotSupportedError);
     }
-
-    if (result == FindAndStoreClassResult::kStoredClass || has_converted_obj) {
+    if (!schema.is_struct_schema()) {
+      return true;
+    }
+    RETURN_IF_ERROR(CheckNotAsDataItemObject(item));
+    if (result == FindAndStoreClassResult::kStoredClass) {
       return true;
     }
 
-    if (!obj_as_dict_ && item.is_entity() && schema.is_struct_schema()) {
-      ASSIGN_OR_RETURN(PyObjectPtr py_obj, NewSimpleNamespace());
-      converted_object_cache_[object_id].obj = std::move(py_obj);
+    ConvertedObjectEntry& entry = converted_object_cache_[object_id];
+    if (entry.obj != nullptr) {
+      return true;
+    }
+
+    if (!obj_as_dict_ && item.is_entity()) {
+      ASSIGN_OR_RETURN(entry.obj, NewSimpleNamespace());
       return true;
     }
     if (item.is_dict() || (obj_as_dict_ && item.is_entity())) {
-      PyObjectPtr result = PyObjectPtr::Own(PyDict_New());
-      if (result == nullptr) {
+      PyObjectPtr dict = PyObjectPtr::Own(PyDict_New());
+      if (dict == nullptr) {
         return arolla::python::StatusWithRawPyErr(
             absl::StatusCode::kInternal, "could not create a new dict");
       }
-      converted_object_cache_[object_id].obj = std::move(result);
+      entry.obj = std::move(dict);
       return true;
     }
     if (item.is_list()) {
-      PyObjectPtr result = PyObjectPtr::Own(PyList_New(0));
-      if (result == nullptr) {
+      PyObjectPtr list = PyObjectPtr::Own(PyList_New(0));
+      if (list == nullptr) {
         return arolla::python::StatusWithRawPyErr(
             absl::StatusCode::kInternal, "could not create a new list");
       }
-      converted_object_cache_[object_id].obj = std::move(result);
+      entry.obj = std::move(list);
       return true;
     }
 
@@ -826,8 +875,51 @@ class ToPyVisitor : public internal::AbstractVisitor {
   }
 
   bool ShouldNotBeConverted(const DataItem& item) {
-    return item.holds_value<ObjectId>() &&
+    return !objects_not_to_convert_.empty() && item.holds_value<ObjectId>() &&
            objects_not_to_convert_.contains(item.value<ObjectId>());
+  }
+
+  static absl::Status MultipleSchemasError(const DataItem& item) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("multiple schemas found for object %v", item));
+  }
+
+  // Must only be called for objects not in `objects_not_to_convert_`.
+  bool IsAsDataItemObject(const ObjectId& object_id) const {
+    DCHECK(!objects_not_to_convert_.contains(object_id));
+    if (!has_as_data_item_objects_) {
+      return false;
+    }
+    PyObject* obj = LookupConvertedPyObject(object_id);
+    return obj != nullptr && arolla::python::IsPyQValueInstance(obj);
+  }
+
+  absl::Status CheckNotAsDataItemObject(const DataItem& item) const {
+    if (IsAsDataItemObject(item.value<ObjectId>())) {
+      return MultipleSchemasError(item);
+    }
+    return absl::OkStatus();
+  }
+
+  absl::StatusOr<bool> IsAsDataItemSchema(const DataItem& schema) {
+    if (!schema.is_struct_schema() || schema.is_implicit_schema()) {
+      return false;
+    }
+    auto [it, inserted] =
+        as_data_item_schema_cache_.try_emplace(schema.value<ObjectId>(), false);
+    if (!inserted) {
+      return it->second;
+    }
+    ASSIGN_OR_RETURN(DataItem metadata,
+                     db_->GetImpl().GetSchemaAttrAllowMissing(
+                         schema, schema::kSchemaMetadataAttr, fallback_span_));
+    if (metadata.holds_value<ObjectId>()) {
+      ASSIGN_OR_RETURN(DataItem flag, db_->GetImpl().GetAttr(
+                                          metadata, kMetadataToPyAsDataItemAttr,
+                                          fallback_span_));
+      it->second = flag.holds_value<bool>() && flag.value<bool>();
+    }
+    return it->second;
   }
 
   // Per-ObjectId state shared across the pre-visit and post-order visit phases.
@@ -849,6 +941,7 @@ class ToPyVisitor : public internal::AbstractVisitor {
     arolla::python::PyObjectPtr absl_nullable target_class;
   };
   absl::flat_hash_map<ObjectId, ConvertedObjectEntry> converted_object_cache_;
+  absl::flat_hash_map<ObjectId, bool> as_data_item_schema_cache_;
 
   // Cache for Python classes that are accessed by path.
   // It is used to avoid looking up the same path multiple times for the same
@@ -865,6 +958,7 @@ class ToPyVisitor : public internal::AbstractVisitor {
 
   bool obj_as_dict_ = false;
   bool include_missing_attrs_ = false;
+  bool has_as_data_item_objects_ = false;
   // Ids of leaf DataItems, which will remain as DataItems and not be
   // converted to Python objects.
   const absl::flat_hash_set<ObjectId>& objects_not_to_convert_;

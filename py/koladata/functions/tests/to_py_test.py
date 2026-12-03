@@ -1857,6 +1857,362 @@ class ToPyTest(parameterized.TestCase):
         py_conversions.to_py(x, output_class=Obj1), Obj1(a=1, b='x')
     )
 
+  def test_to_py_as_data_item_metadata(self):
+    bag = object_factories.mutable_bag()
+    doc_schema = bag.named_schema('Doc', url=schema_constants.STRING)
+    ref_schema = bag.uu_schema(
+        seed='__test_ref__',
+        _target=kd.nofollow_schema(doc_schema),
+    )
+    bag.merge_inplace(kd.metadata(ref_schema, __to_py_as_data_item__=True))
+
+    d0 = bag.new(schema=doc_schema, url='https://a')
+    d1 = bag.new(schema=doc_schema, url='https://b')
+    r0 = bag.new(schema=ref_schema, _target=kd.nofollow(d0))
+    r1 = bag.new(schema=ref_schema, _target=kd.nofollow(d1))
+
+    root = bag.new(
+        docs=bag.list([d0, d1]),
+        typed_ref=r0,
+        obj_list=bag.list(
+            [r0, r1, r0, 'tag'], item_schema=schema_constants.OBJECT
+        ),
+        obj_dict=bag.dict(
+            ds(['first']),
+            ds([kd.to_object(r0)], schema=schema_constants.OBJECT),
+            key_schema=schema_constants.OBJECT,
+            value_schema=schema_constants.OBJECT,
+        ),
+    )
+
+    tree = py_conversions.to_pytree(root, max_depth=-1)
+    self.assertEqual(tree['docs'], [{'url': 'https://a'}, {'url': 'https://b'}])
+    testing.assert_equal(tree['typed_ref'], r0)
+    testing.assert_equal(tree['obj_list'][0], r0)
+    testing.assert_equal(tree['obj_list'][1], r1)
+    self.assertIs(tree['obj_list'][0], tree['obj_list'][2])
+    self.assertEqual(tree['obj_list'][3], 'tag')
+    self.assertIs(tree['typed_ref'], tree['obj_dict']['first'])
+
+    # SimpleNamespace mode (`obj_as_dict=False`) keeps flagged items as
+    # DataItems as well.
+    ns = py_conversions.to_py(root, max_depth=-1)
+    testing.assert_equal(ns.typed_ref, r0)
+    self.assertIs(ns.typed_ref, ns.obj_list[0])
+    self.assertIs(ns.typed_ref, ns.obj_dict['first'])
+
+    # Works with output_class when the same leaf item is reached via both a
+    # concretely typed field and an Any container, in either traversal order.
+    @dataclasses.dataclass
+    class RowTypedFirst:
+      a_typed_ref: data_slice.DataSlice
+      z_obj_list: list[Any]
+
+    @dataclasses.dataclass
+    class RowObjFirst:
+      a_obj_list: list[Any]
+      z_typed_ref: data_slice.DataSlice
+
+    root_typed_first = bag.new(
+        a_typed_ref=r0,
+        z_obj_list=bag.list([r0, r1], item_schema=schema_constants.OBJECT),
+    )
+    row_tf = py_conversions.to_py(
+        root_typed_first, max_depth=-1, output_class=RowTypedFirst
+    )
+    testing.assert_equal(row_tf.a_typed_ref, r0)
+    self.assertIs(row_tf.a_typed_ref, row_tf.z_obj_list[0])
+
+    root_obj_first = bag.new(
+        a_obj_list=bag.list([r0, r1], item_schema=schema_constants.OBJECT),
+        z_typed_ref=r0,
+    )
+    row_of = py_conversions.to_py(
+        root_obj_first, max_depth=-1, output_class=RowObjFirst
+    )
+    testing.assert_equal(row_of.z_typed_ref, r0)
+    self.assertIs(row_of.z_typed_ref, row_of.a_obj_list[0])
+
+    # Same flagged item reached via two OBJECT containers with different
+    # element annotations.
+    @dataclasses.dataclass
+    class RowTwoObjLists:
+      a_typed_list: list[data_slice.DataSlice]
+      z_any_list: list[Any]
+
+    root_two_obj_lists = bag.new(
+        a_typed_list=bag.list([r0], item_schema=schema_constants.OBJECT),
+        z_any_list=bag.list([r0], item_schema=schema_constants.OBJECT),
+    )
+    row_tol = py_conversions.to_py(
+        root_two_obj_lists, max_depth=-1, output_class=RowTwoObjLists
+    )
+    testing.assert_equal(row_tol.a_typed_list[0], r0)
+    self.assertIs(row_tol.a_typed_list[0], row_tol.z_any_list[0])
+
+  def test_to_py_as_data_item_list_and_dict_schemas(self):
+    bag = object_factories.mutable_bag()
+    flagged_list_schema = bag.list_schema(schema_constants.INT32)
+    flagged_dict_schema = bag.dict_schema(
+        schema_constants.STRING, schema_constants.INT32
+    )
+    bag.merge_inplace(
+        kd.metadata(flagged_list_schema, __to_py_as_data_item__=True)
+    )
+    bag.merge_inplace(
+        kd.metadata(flagged_dict_schema, __to_py_as_data_item__=True)
+    )
+
+    lst = bag.list([1, 2], schema=flagged_list_schema)
+    dct = bag.dict({'k': 10}, schema=flagged_dict_schema)
+    root = bag.new(
+        typed_list=lst,
+        typed_dict=dct,
+        obj_list=bag.list([lst, dct], item_schema=schema_constants.OBJECT),
+    )
+
+    for obj_as_dict in (False, True):
+      with self.subTest(obj_as_dict=obj_as_dict):
+        res = py_conversions.to_py(root, max_depth=-1, obj_as_dict=obj_as_dict)
+        typed_list = res['typed_list'] if obj_as_dict else res.typed_list
+        typed_dict = res['typed_dict'] if obj_as_dict else res.typed_dict
+        obj_list = res['obj_list'] if obj_as_dict else res.obj_list
+
+        testing.assert_equal(typed_list, lst)
+        testing.assert_equal(typed_dict, dct)
+        self.assertIs(typed_list, obj_list[0])
+        self.assertIs(typed_dict, obj_list[1])
+
+  def test_to_py_as_data_item_implicit_schema_ignored(self):
+    bag = object_factories.mutable_bag()
+    o = bag.obj(a=1)
+    bag.merge_inplace(
+        kd.metadata(o.get_obj_schema(), __to_py_as_data_item__=True)
+    )
+    self.assertEqual(py_conversions.to_pytree(o, max_depth=-1), {'a': 1})
+    self.assertEqual(
+        py_conversions.to_pytree(bag.new(x=o), max_depth=-1), {'x': {'a': 1}}
+    )
+
+    # Big-allocation implicit schemas are also ignored.
+    objs = bag.obj(a=ds([10, 20]))
+    bag.merge_inplace(
+        kd.metadata(objs.S[0].get_obj_schema(), __to_py_as_data_item__=True)
+    )
+    self.assertEqual(
+        py_conversions.to_pytree(objs, max_depth=-1), [{'a': 10}, {'a': 20}]
+    )
+
+  def test_to_py_as_data_item_root_and_non_true_metadata(self):
+    bag = object_factories.mutable_bag()
+    flagged_schema = bag.named_schema('Flagged', a=schema_constants.INT32)
+    bag.merge_inplace(kd.metadata(flagged_schema, __to_py_as_data_item__=True))
+
+    x0 = bag.new(schema=flagged_schema, a=1)
+    x1 = bag.new(schema=flagged_schema, a=2)
+
+    # 0D root (with and without output_class) and 1D slice root.
+    testing.assert_equal(py_conversions.to_py(x0, max_depth=-1), x0)
+    testing.assert_equal(
+        py_conversions.to_py(
+            x0, max_depth=-1, output_class=data_slice.DataSlice
+        ),
+        x0,
+    )
+
+    res1 = py_conversions.to_py(ds([x0, x1]), max_depth=-1)
+    self.assertLen(res1, 2)
+    testing.assert_equal(res1[0], x0)
+    testing.assert_equal(res1[1], x1)
+
+    obj_slice = ds(
+        [kd.to_object(x0), kd.to_object(x1)],
+        schema=schema_constants.OBJECT,
+    )
+    res1_obj = py_conversions.to_py(obj_slice, max_depth=-1)
+    self.assertLen(res1_obj, 2)
+    testing.assert_equal(res1_obj[0], x0.with_bag(obj_slice.get_bag()))
+    testing.assert_equal(res1_obj[1], x1.with_bag(obj_slice.get_bag()))
+
+    # False, non-bool, and unrelated metadata values convert normally.
+    for meta in (
+        {'__to_py_as_data_item__': False},
+        {'__to_py_as_data_item__': 1},
+        {'__to_py_as_data_item__': 'true'},
+        {'other_attr': 123},
+    ):
+      with self.subTest(meta=meta):
+        s = bag.new_schema(a=schema_constants.INT32)
+        bag.merge_inplace(kd.metadata(s, **meta))
+        item = bag.new(schema=s, a=7)
+        self.assertEqual(py_conversions.to_pytree(item, max_depth=-1), {'a': 7})
+
+  def test_to_py_as_data_item_schema_conflict(self):
+    bag = object_factories.mutable_bag()
+    s_flagged = bag.named_schema('Flagged', a=schema_constants.INT32)
+    s_regular = bag.named_schema('Regular', a=schema_constants.INT32)
+    s_flagged_alt = bag.named_schema('FlaggedAlt', a=schema_constants.INT32)
+    bag.merge_inplace(kd.metadata(s_flagged, __to_py_as_data_item__=True))
+    bag.merge_inplace(kd.metadata(s_flagged_alt, __to_py_as_data_item__=True))
+
+    ent = bag.new(schema=s_flagged, a=1)
+    ent_regular = kd.schema.unsafe_with_schema(ent, s_regular)
+    obj_ent = bag.new(schema=s_regular, a=2)
+
+    @dataclasses.dataclass
+    class RegularDc:
+      a: int
+
+    @dataclasses.dataclass
+    class ConflictRoot:
+      a_regular: RegularDc
+      z_flagged: Any
+
+    @dataclasses.dataclass
+    class ConflictObjRoot:
+      a_regular: RegularDc
+      z_obj: list[RegularDc]
+
+    # Flagged first, then unflagged with nested ObjectId child under
+    # output_class (caught before traversing children).
+    nested_child = bag.new(x=1)
+    s_flagged_nested = bag.named_schema(
+        'FlaggedNested', child=nested_child.get_schema()
+    )
+    s_regular_nested = bag.named_schema(
+        'RegularNested', child=nested_child.get_schema()
+    )
+    bag.merge_inplace(
+        kd.metadata(s_flagged_nested, __to_py_as_data_item__=True)
+    )
+    ent_nested = bag.new(schema=s_flagged_nested, child=nested_child)
+
+    @dataclasses.dataclass
+    class ChildDc:
+      x: int
+
+    @dataclasses.dataclass
+    class NestedDc:
+      child: ChildDc
+
+    @dataclasses.dataclass
+    class ConflictNestedRoot:
+      a_flagged: Any
+      z_regular: NestedDc
+
+    # Unflagged list/dict with concrete output_class first, then same object
+    # via OBJECT whose __schema__ is flagged (caught in VisitList / VisitDict).
+    l_flagged = bag.list_schema(schema_constants.INT32)
+    l_regular = bag.new_schema(__items__=schema_constants.INT32)
+    bag.merge_inplace(kd.metadata(l_flagged, __to_py_as_data_item__=True))
+    lst = bag.list([1, 2], schema=l_flagged)
+
+    @dataclasses.dataclass
+    class ConflictListObjRoot:
+      a_regular: list  # pylint: disable=g-bare-generic
+      z_obj: list[list]  # pylint: disable=g-bare-generic
+
+    d_flagged = bag.dict_schema(schema_constants.STRING, schema_constants.INT32)
+    d_regular = bag.new_schema(
+        __keys__=schema_constants.STRING, __values__=schema_constants.INT32
+    )
+    bag.merge_inplace(kd.metadata(d_flagged, __to_py_as_data_item__=True))
+    dct = bag.dict({'k': 1}, schema=d_flagged)
+
+    @dataclasses.dataclass
+    class ConflictDictObjRoot:
+      a_regular: dict  # pylint: disable=g-bare-generic
+      z_obj: list[dict]  # pylint: disable=g-bare-generic
+
+    root_r_then_f = bag.new(a_regular=ent_regular, z_flagged=ent)
+    cases = (
+        ('f_then_r', bag.new(a_flagged=ent, z_regular=ent_regular), None),
+        ('r_then_f', root_r_then_f, None),
+        ('r_then_f_output_class', root_r_then_f, ConflictRoot),
+        (
+            'r_then_obj_f',
+            bag.new(
+                a_regular=ent_regular,
+                z_obj=bag.list([ent], item_schema=schema_constants.OBJECT),
+            ),
+            ConflictObjRoot,
+        ),
+        (
+            'obj_conflict',
+            bag.new(
+                a_flagged=kd.schema.unsafe_with_schema(obj_ent, s_flagged),
+                z_obj=bag.list([obj_ent], item_schema=schema_constants.OBJECT),
+            ),
+            None,
+        ),
+        (
+            'two_flagged',
+            bag.new(
+                a_flagged=ent,
+                z_flagged_alt=kd.schema.unsafe_with_schema(ent, s_flagged_alt),
+            ),
+            None,
+        ),
+        (
+            'f_then_r_nested',
+            bag.new(
+                a_flagged=ent_nested,
+                z_regular=kd.schema.unsafe_with_schema(
+                    ent_nested, s_regular_nested
+                ),
+            ),
+            ConflictNestedRoot,
+        ),
+        (
+            'list_obj_conflict',
+            bag.new(
+                a_regular=kd.schema.unsafe_with_schema(lst, l_regular),
+                z_obj=bag.list([lst], item_schema=schema_constants.OBJECT),
+            ),
+            ConflictListObjRoot,
+        ),
+        (
+            'dict_obj_conflict',
+            bag.new(
+                a_regular=kd.schema.unsafe_with_schema(dct, d_regular),
+                z_obj=bag.list([dct], item_schema=schema_constants.OBJECT),
+            ),
+            ConflictDictObjRoot,
+        ),
+    )
+    for name, root, output_class in cases:
+      with self.subTest(case=name):
+        with self.assertRaisesRegex(
+            ValueError, 'multiple schemas found for object'
+        ):
+          if output_class is None:
+            _ = py_conversions.to_pytree(root, max_depth=-1)
+          else:
+            _ = py_conversions.to_py(
+                root, max_depth=-1, output_class=output_class
+            )
+
+    # Flagged entity also reached via an ITEMID-typed field.
+    root_itemid = bag.new(a_flagged=ent, z_itemid=ent.get_itemid())
+    with self.assertRaisesRegex(
+        ValueError, 'ITEMID schema is not supported in to_py conversion'
+    ):
+      _ = py_conversions.to_pytree(root_itemid, max_depth=-1)
+
+  def test_to_py_as_data_item_max_depth(self):
+    bag = object_factories.mutable_bag()
+    flagged_schema = bag.named_schema('Flagged', a=schema_constants.INT32)
+    bag.merge_inplace(kd.metadata(flagged_schema, __to_py_as_data_item__=True))
+
+    flagged_item = bag.new(schema=flagged_schema, a=1)
+    root = bag.new(flagged=flagged_item, regular=bag.new(b=2))
+
+    # At max_depth=2, `flagged` (depth 1) is kept as a DataItem with its bag,
+    # while `regular` is converted normally.
+    res = py_conversions.to_pytree(root, max_depth=2)
+    testing.assert_equal(res['flagged'], flagged_item)
+    self.assertEqual(res['regular'], {'b': 2})
+
 
 class ToPytreeTest(absltest.TestCase):
 
