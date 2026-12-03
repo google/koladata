@@ -533,6 +533,30 @@ assigned schema: ENTITY(u=INT64)"""),
     ):
       kd.py.map_py(lambda x: x + 1, ds([1, 2, 3]), max_threads=4)
 
+  @arolla.abc.add_default_cancellation_context
+  def test_error_cancels_inflight_workers(self):
+    parent_ctx = arolla.abc.current_cancellation_context()
+    assert parent_ctx is not None
+    slow_started = threading.Event()
+    slow_cancelled = threading.Event()
+
+    def fn(x):
+      if x == 0:
+        with arolla.abc.subscribe_to_cancellation(slow_cancelled.set):
+          slow_started.set()
+          self.assertTrue(slow_cancelled.wait(timeout=5.0))
+        return 0
+      self.assertTrue(slow_started.wait(timeout=5.0))
+      raise RuntimeError('worker boom')
+
+    with arolla.testing.assert_raises(
+        ValueError,
+        root_cause=arolla.testing.exc(RuntimeError, 'worker boom'),
+    ):
+      kd.py.map_py(fn, ds([0, 1, 2]), max_threads=2)
+    self.assertTrue(slow_cancelled.is_set())
+    self.assertFalse(parent_ctx.cancelled())
+
   def test_understandable_error(self):
     def foo(x):
       return x + I.x

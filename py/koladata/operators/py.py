@@ -317,7 +317,9 @@ def _parallel_map(
   # time, rather than one task per item: scheduling a task and handing over its
   # result costs far more than a cheap `fn`, and the context propagation of
   # `_ThreadPoolExecutor` then only happens once per worker.
-  cancellation_context = arolla.abc.current_cancellation_context()
+  cancellation_context = arolla.abc.CancellationContext(
+      parent=arolla.abc.current_cancellation_context()
+  )
   items = list(zip(*iterables))
   result = [None] * len(items)
   index_lock = threading.Lock()
@@ -353,6 +355,9 @@ def _parallel_map(
         raise done
       item_completed_callback(result[done])  # pyrefly: ignore[not-callable]
     return result
+  except BaseException:
+    cancellation_context.cancel('map_py aborted')
+    raise
   finally:
     stopped.set()
     # we do not use `with` syntax to pass non default arguments
