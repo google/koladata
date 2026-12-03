@@ -679,13 +679,10 @@ absl::Status DecodeAttrProto(const KodaV1Proto::AttrProto& attr_proto,
         auto bitmap = values.types_buffer().ToSetBitmap();
         arolla::Buffer<internal::ObjectId>::Builder objects_builder(
             values.size());
-        size_t id = 0;
-        arolla::bitmap::Iterate(bitmap, 0, values.size(), [&](bool present) {
-          if (present) {
-            objects_builder.Set(id, alloc.ObjectByOffset(id));
-          }
-          ++id;
-        });
+        arolla::bitmap::ForEachPresent(
+            bitmap, 0, values.size(), [&](int64_t id) {
+              objects_builder.Set(id, alloc.ObjectByOffset(id));
+            });
 
         objects = internal::DataSliceImpl::CreateWithAllocIds(
             internal::AllocationIdSet(alloc),

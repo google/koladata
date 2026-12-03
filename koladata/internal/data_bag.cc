@@ -1336,12 +1336,8 @@ absl::Status DataBagImpl::SetAttrFullAlloc(AllocationId alloc_id,
   // Fallback to slow merge with previous data sources.
   auto bitmap = values.types_buffer().ToSetBitmap();
   arolla::Buffer<internal::ObjectId>::Builder objects_builder(values.size());
-  size_t id = 0;
-  arolla::bitmap::Iterate(bitmap, 0, values.size(), [&](bool present) {
-    if (present) {
-      objects_builder.Set(id, alloc_id.ObjectByOffset(id));
-    }
-    ++id;
+  arolla::bitmap::ForEachPresent(bitmap, 0, values.size(), [&](int64_t id) {
+    objects_builder.Set(id, alloc_id.ObjectByOffset(id));
   });
   DataSliceImpl objects = internal::DataSliceImpl::CreateWithAllocIds(
       internal::AllocationIdSet(alloc_id),
