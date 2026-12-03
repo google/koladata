@@ -15,8 +15,6 @@
 load("@pip_deps//:requirements.bzl", "requirement")
 load("@rules_python//python:defs.bzl", "py_test")
 
-# Package for KolaData documentation.
-
 package(default_visibility = [
     "//koladata:internal",
 ])
