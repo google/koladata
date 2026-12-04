@@ -248,24 +248,45 @@ class ToPyTest(parameterized.TestCase):
     self.assertEqual(converted.items[1].c, 3)
     self.assertEqual(converted.mapping['k'].e, 4)
 
+  def test_output_class_any_field_dict_with_itemid_keys(self):
+    @dataclasses.dataclass
+    class ObjWithAnyDict:
+      untyped_dict: Any
+      any_key_dict: dict[Any, str]
+
+    k1 = fns.obj(a=1, b='x').get_itemid()
+    k2 = fns.new(a=2, b='y').get_itemid()
+    root = fns.new(
+        untyped_dict=fns.dict(k1, 'v1'),
+        any_key_dict=fns.dict(k2, 'v2'),
+    )
+
+    converted = py_conversions.to_py(root, output_class=ObjWithAnyDict)
+    self.assertEqual(converted.untyped_dict, {k1.no_bag(): 'v1'})
+    self.assertEqual(converted.any_key_dict, {k2.no_bag(): 'v2'})
+
   def test_output_class_any_field_special_values(self):
     @dataclasses.dataclass
     class ObjWithAnySpecials:
       mask_val: Any
       dtype_val: Any
       expr_val: Any
+      itemid_val: Any
 
     quote = arolla.quote(arolla.L.x)
+    itemid = fns.new(x=1).get_itemid()
     root = fns.new(
         mask_val=mask_constants.present,
         dtype_val=schema_constants.INT32,
         expr_val=ds(quote),
+        itemid_val=itemid,
     )
 
     converted = py_conversions.to_py(root, output_class=ObjWithAnySpecials)
     testing.assert_equal(converted.mask_val, mask_constants.present)
     testing.assert_equal(converted.dtype_val, schema_constants.INT32)
     testing.assert_equal(converted.expr_val, quote)
+    testing.assert_equal(converted.itemid_val, itemid.no_bag())
 
   @parameterized.parameters(None, Any | None, Optional[Any])
   def test_output_class_optional_any_at_root(self, cls):
@@ -284,10 +305,14 @@ class ToPyTest(parameterized.TestCase):
         py_conversions.to_py(ds(quote), output_class=cls), quote
     )
     itemid = fns.new(x=1).get_itemid()
-    with self.assertRaisesRegex(
-        ValueError, 'ITEMID schema is not supported in to_py conversion'
-    ):
-      _ = py_conversions.to_py(itemid, output_class=cls)
+    testing.assert_equal(
+        py_conversions.to_py(itemid, output_class=cls), itemid.no_bag()
+    )
+    k = fns.obj(a=1).get_itemid()
+    self.assertEqual(
+        py_conversions.to_py(fns.dict(k, 'v'), output_class=cls),
+        {k.no_bag(): 'v'},
+    )
     no_bag_obj = fns.obj(a=1).no_bag()
     testing.assert_equal(
         py_conversions.to_py(no_bag_obj, output_class=cls), no_bag_obj
@@ -487,6 +512,31 @@ class ToPyTest(parameterized.TestCase):
             ' conversion',
         ):
           _ = py_conversions.to_py(root, output_class=ObjWithDict)
+
+  def test_output_class_dict_with_itemid_keys(self):
+    k = fns.new(a=1, b='x').get_itemid()
+    d = fns.dict(k, 'c')
+    self.assertEqual(
+        py_conversions.to_py(d, output_class=dict[Any, str]),
+        {k.no_bag(): 'c'},
+    )
+    self.assertEqual(
+        py_conversions.to_py(d, output_class=dict),
+        {k.no_bag(): 'c'},
+    )
+    with self.assertRaisesRegex(
+        ValueError, 'itemid is only supported with Any output type'
+    ):
+      _ = py_conversions.to_py(d, output_class=dict[int, str])
+    with self.assertRaisesRegex(
+        ValueError, 'itemid is only supported with Any output type'
+    ):
+      _ = py_conversions.to_py(d, output_class=dict[Obj1, str])
+    with self.assertRaisesRegex(
+        ValueError,
+        'dict keys must be strings when converting dict to dataclass',
+    ):
+      _ = py_conversions.to_py(d, output_class=Obj1)
 
   def test_output_class_for_dict_properly_checked(self):
     data = {'a': 1, 'b': '2'}
@@ -1286,6 +1336,36 @@ class ToPyTest(parameterized.TestCase):
         {},
     )
 
+  def test_dict_with_itemid_keys(self):
+    e = fns.new(a=1)
+    lst = fns.list([1, 2])
+    d_item = fns.dict({'c': 3})
+    keys = ds([e.get_itemid(), lst.get_itemid(), d_item.get_itemid()])
+    d = fns.dict(keys, ds([1, 2, 3]))
+    expected = {
+        e.get_itemid().no_bag(): 1,
+        lst.get_itemid().no_bag(): 2,
+        d_item.get_itemid().no_bag(): 3,
+    }
+    self.assertEqual(py_conversions.to_py(d), expected)
+    self.assertEqual(py_conversions.to_py(d, max_depth=-1), expected)
+    self.assertEqual(py_conversions.to_py(d, max_depth=1), expected)
+    self.assertEqual(py_conversions.to_py(d, obj_as_dict=True), expected)
+    self.assertEqual(py_conversions.to_py(fns.obj(d)), expected)
+    testing.assert_equal(py_conversions.to_py(d, max_depth=0), d)
+
+    # Same ObjectId used both as ITEMID key and as entity value.
+    d_same_id = fns.dict(e.get_itemid(), e)
+    self.assertEqual(
+        py_conversions.to_py(d_same_id, max_depth=-1),
+        {e.get_itemid().no_bag(): _default_obj(a=1)},
+    )
+    res_depth1 = py_conversions.to_py(d_same_id, max_depth=1)
+    self.assertEqual(list(res_depth1.keys()), [e.get_itemid().no_bag()])
+    testing.assert_equal(
+        res_depth1[e.get_itemid().no_bag()], d_same_id[e.get_itemid()]
+    )
+
   def test_dict_with_mixed_primitive_object_keys(self):
     d = fns.dict(
         ds([1, 'a', mask_constants.present]),
@@ -1687,23 +1767,157 @@ class ToPyTest(parameterized.TestCase):
     res = py_conversions.to_py(x)
     self.assertEqual(res, _py_types.SimpleNamespace(x=123))
 
-  def test_itemid_not_supported(self):
-    a = fns.new(x=1).get_itemid()
-    for name, x in (
-        ('item', a),
-        ('no_bag', a.no_bag()),
-        ('slice', ds([a, a])),
-        ('list_item', fns.list([a], item_schema=schema_constants.ITEMID)),
-        ('dict_key', fns.dict({a: 1}, key_schema=schema_constants.ITEMID)),
-        ('dict_value', fns.dict({1: a}, value_schema=schema_constants.ITEMID)),
-        ('entity_attr', fns.new(x=a)),
-        ('object_attr', fns.obj(x=a)),
-    ):
-      with self.subTest(name):
-        with self.assertRaisesRegex(
-            ValueError, 'ITEMID schema is not supported in to_py conversion'
-        ):
-          _ = py_conversions.to_py(x)
+  def test_itemid(self):
+    entity_id = fns.new(x=1).get_itemid()
+    obj_id = fns.obj(x=2).get_itemid()
+    list_id = fns.list([1, 2]).get_itemid()
+    dict_id = fns.dict({'a': 1}).get_itemid()
+    schema_id = (
+        kde.schema.new_schema(
+            value=schema_constants.OBJECT,
+            name=schema_constants.STRING,
+        )
+        .get_itemid()
+        .eval()
+    )
+
+    with self.subTest('root_item'):
+      testing.assert_equal(py_conversions.to_py(entity_id), entity_id.no_bag())
+      testing.assert_equal(
+          py_conversions.to_py(entity_id, max_depth=0), entity_id.no_bag()
+      )
+      testing.assert_equal(
+          py_conversions.to_py(entity_id.no_bag()), entity_id.no_bag()
+      )
+      testing.assert_equal(
+          py_conversions.to_py(fns.new(x=entity_id).x), entity_id.no_bag()
+      )
+      testing.assert_equal(py_conversions.to_py(schema_id), schema_id.no_bag())
+
+    with self.subTest('root_slice'):
+      root_with_bag = fns.new(
+          x=ds([entity_id, obj_id, None], schema_constants.ITEMID)
+      ).x
+      self.assertEqual(
+          py_conversions.to_py(
+              ds([entity_id, obj_id, None], schema_constants.ITEMID)
+          ),
+          [entity_id.no_bag(), obj_id.no_bag(), None],
+      )
+      self.assertEqual(
+          py_conversions.to_py(root_with_bag),
+          [entity_id.no_bag(), obj_id.no_bag(), None],
+      )
+      testing.assert_equal(
+          py_conversions.to_py(root_with_bag)[0], entity_id.no_bag()
+      )
+
+    with self.subTest('list'):
+      self.assertEqual(
+          py_conversions.to_py(
+              fns.list(
+                  [entity_id, obj_id, list_id, dict_id, None],
+                  item_schema=schema_constants.ITEMID,
+              )
+          ),
+          [
+              entity_id.no_bag(),
+              obj_id.no_bag(),
+              list_id.no_bag(),
+              dict_id.no_bag(),
+              None,
+          ],
+      )
+
+    with self.subTest('dict_value'):
+      self.assertEqual(
+          py_conversions.to_py(
+              fns.dict({1: entity_id}, value_schema=schema_constants.ITEMID)
+          ),
+          {1: entity_id.no_bag()},
+      )
+
+    with self.subTest('attrs'):
+      converted_entity = py_conversions.to_py(fns.new(x=entity_id))
+      self.assertEqual(converted_entity, _default_obj(x=entity_id.no_bag()))
+      testing.assert_equal(converted_entity.x, entity_id.no_bag())
+      self.assertEqual(
+          py_conversions.to_py(fns.obj(x=entity_id)),
+          _default_obj(x=entity_id.no_bag()),
+      )
+      self.assertEqual(
+          py_conversions.to_py(fns.new(x=entity_id), obj_as_dict=True),
+          {'x': entity_id.no_bag()},
+      )
+
+  def test_same_object_as_itemid_and_entity(self):
+    @dataclasses.dataclass
+    class Inner:
+      x: int
+
+    @dataclasses.dataclass
+    class IgnoresItemId:
+      b: Inner
+
+    e = fns.new(x=1)
+    itemid = e.get_itemid()
+    root = fns.obj(a=itemid, b=e)
+
+    converted = py_conversions.to_py(root)
+    testing.assert_equal(converted.a, itemid.no_bag())
+    self.assertEqual(converted.b, _default_obj(x=1))
+
+    converted_rev = py_conversions.to_py(fns.obj(a=e, b=itemid))
+    self.assertEqual(converted_rev.a, _default_obj(x=1))
+    testing.assert_equal(converted_rev.b, itemid.no_bag())
+
+    self.assertEqual(
+        py_conversions.to_py(root, output_class=IgnoresItemId),
+        IgnoresItemId(b=Inner(x=1)),
+    )
+
+    # Mixed OBJECT slice where the same attr holds ITEMID, entity, and int.
+    mixed = py_conversions.to_py(
+        fns.slice([fns.obj(x=itemid), fns.obj(x=e), fns.obj(x=42)])
+    )
+    testing.assert_equal(mixed[0].x, itemid.no_bag())
+    self.assertEqual(mixed[1].x, _default_obj(x=1))
+    self.assertEqual(mixed[2].x, 42)
+
+    # Big-allocation OBJECT slice exercising per-item schemas in GetValues.
+    bag = object_factories.mutable_bag()
+    big_objs = bag.obj(a=ds([1, 2, 3]))
+    big_objs.S[0].x = itemid
+    big_objs.S[1].x = e
+    big_objs.S[2].x = 42
+    mixed_big = py_conversions.to_py(big_objs)
+    testing.assert_equal(mixed_big[0].x, itemid.no_bag())
+    self.assertEqual(mixed_big[1].x, _default_obj(x=1))
+    self.assertEqual(mixed_big[2].x, 42)
+
+    # max_depth=1 keeps entity unconverted without colliding with ITEMID.
+    root_entity = fns.new(id=itemid, child=e)
+    depth1 = py_conversions.to_py(root_entity, max_depth=1)
+    testing.assert_equal(depth1.id, itemid.no_bag())
+    testing.assert_equal(depth1.child, root_entity.child)
+
+    # Duplicate occurrences of an ITEMID share a single cached DataItem.
+    dup = py_conversions.to_py(
+        fns.obj(
+            a=itemid,
+            b=itemid,
+            c=fns.list([itemid, itemid], item_schema=schema_constants.ITEMID),
+            d=fns.dict(itemid, itemid),
+            e=e,
+        )
+    )
+    self.assertIs(dup.a, dup.b)
+    self.assertIs(dup.a, dup.c[0])
+    self.assertIs(dup.a, dup.c[1])
+    key, val = next(iter(dup.d.items()))
+    self.assertIs(dup.a, key)
+    self.assertIs(dup.a, val)
+    self.assertEqual(dup.e, _default_obj(x=1))
 
   def test_schema_fails(self):
     @dataclasses.dataclass
@@ -1730,14 +1944,108 @@ class ToPyTest(parameterized.TestCase):
           _ = py_conversions.to_py(x, output_class=output_class)
 
   def test_itemid_with_output_class(self):
+    @dataclasses.dataclass
+    class HasAnyRef:
+      y: int
+      ref: Any
+
+    @dataclasses.dataclass
+    class HasIntRef:
+      ref: int
+
+    @dataclasses.dataclass
+    class HasOptionalIntRef:
+      ref: int | None
+
+    @dataclasses.dataclass
+    class HasObjRef:
+      ref: Obj1
+
+    @dataclasses.dataclass
+    class HasAnyAndIntRef:
+      a: Any
+      b: int
+
     a = fns.new(x=1).get_itemid()
     x = fns.new(y=1, ref=a)
-    with self.assertRaisesRegex(
-        ValueError, 'ITEMID schema is not supported in to_py conversion'
-    ):
-      _ = py_conversions.to_py(x, output_class=_py_types.SimpleNamespace)
+    self.assertEqual(
+        py_conversions.to_py(x, output_class=_py_types.SimpleNamespace),
+        _py_types.SimpleNamespace(y=1, ref=a.no_bag()),
+    )
+    self.assertEqual(
+        py_conversions.to_py(x, output_class=HasAnyRef),
+        HasAnyRef(y=1, ref=a.no_bag()),
+    )
     # The ITEMID attribute is filtered out by the output class.
     self.assertEqual(py_conversions.to_py(x, output_class=A), A(y=1))
+    self.assertEqual(
+        py_conversions.to_py(
+            fns.list([a], item_schema=schema_constants.ITEMID),
+            output_class=list[Any],
+        ),
+        [a.no_bag()],
+    )
+    self.assertEqual(
+        py_conversions.to_py(
+            fns.list([a], item_schema=schema_constants.ITEMID),
+            output_class=tuple[Any, ...],
+        ),
+        (a.no_bag(),),
+    )
+
+    @dataclasses.dataclass
+    class Empty:
+      pass
+
+    self.assertEqual(
+        py_conversions.to_py(
+            fns.dict({'ref': a}, value_schema=schema_constants.ITEMID),
+            output_class=Empty,
+        ),
+        Empty(),
+    )
+
+    for name, value, output_class in (
+        ('root_str', a, str),
+        ('root_slice_str', ds([a], schema_constants.ITEMID), str),
+        ('root_simplenamespace', a, _py_types.SimpleNamespace),
+        (
+            'list_int',
+            fns.list([a], item_schema=schema_constants.ITEMID),
+            list[int],
+        ),
+        ('dict_key_str', fns.dict(a, 1), dict[str, int]),
+        ('dict_value_int', fns.dict('k', a), dict[str, int]),
+        ('entity_int_field', fns.new(ref=a), HasIntRef),
+        ('entity_obj_field', fns.obj(ref=a), HasObjRef),
+        ('dict_to_dataclass_int_field', fns.dict({'ref': a}), HasIntRef),
+        (
+            'cached_any_then_concrete_int',
+            fns.new(a=a, b=a),
+            HasAnyAndIntRef,
+        ),
+    ):
+      with self.subTest(name):
+        with self.assertRaisesRegex(
+            ValueError, 'itemid is only supported with Any output type'
+        ):
+          _ = py_conversions.to_py(value, output_class=output_class)
+
+    with self.assertRaisesRegex(
+        ValueError,
+        'dict keys must be strings when converting dict to dataclass',
+    ):
+      _ = py_conversions.to_py(fns.dict(a, 1), output_class=HasIntRef)
+
+    missing_itemid = fns.new(ref=fns.item(None, schema_constants.ITEMID))
+    self.assertEqual(
+        py_conversions.to_py(missing_itemid, output_class=HasOptionalIntRef),
+        HasOptionalIntRef(ref=None),
+    )
+    with self.assertRaisesRegex(
+        ValueError, 'field cannot have missing values: ref'
+    ):
+      _ = py_conversions.to_py(missing_itemid, output_class=HasIntRef)
 
   def test_no_bag(self):
     x = fns.list([1, 2]).no_bag()
@@ -2169,12 +2477,12 @@ class ToPyTest(parameterized.TestCase):
                 root, max_depth=-1, output_class=output_class
             )
 
-    # Flagged entity also reached via an ITEMID-typed field.
+    # Flagged entity also reached via an ITEMID-typed field converts both
+    # without colliding.
     root_itemid = bag.new(a_flagged=ent, z_itemid=ent.get_itemid())
-    with self.assertRaisesRegex(
-        ValueError, 'ITEMID schema is not supported in to_py conversion'
-    ):
-      _ = py_conversions.to_pytree(root_itemid, max_depth=-1)
+    res_itemid = py_conversions.to_pytree(root_itemid, max_depth=-1)
+    testing.assert_equal(res_itemid['a_flagged'], ent)
+    testing.assert_equal(res_itemid['z_itemid'], ent.get_itemid().no_bag())
 
   def test_to_py_as_data_item_max_depth(self):
     bag = object_factories.mutable_bag()

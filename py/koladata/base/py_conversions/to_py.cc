@@ -68,8 +68,6 @@ using internal::DataItem;
 using internal::DataSliceImpl;
 using internal::ObjectId;
 
-constexpr absl::string_view kItemIdNotSupportedError =
-    "ITEMID schema is not supported in to_py conversion";
 constexpr absl::string_view kSchemaNotSupportedError =
     "schema is not supported in to_py conversion";
 constexpr absl::string_view kUnsupportedDictKeyError =
@@ -132,21 +130,35 @@ class ToPyVisitor : public internal::AbstractVisitor {
     };
   }
 
+  // Returns the synthetic ObjectId token registered during PrevisitSlice for
+  // ITEMID values, so Visit* distinguishes ITEMIDs from entities, lists, or
+  // dicts sharing the same ObjectId without per-item schema lookups.
   absl::StatusOr<DataItem> GetValue(const DataItem& item,
                                     const DataItem& schema) final {
-    // Visitor has to implement this method, but we don't need it, so leave it
-    // as a no-op.
+    if (!schema.is_itemid_schema() || !item.holds_value<ObjectId>()) {
+      return item;
+    }
+    if (auto it = itemid_to_token_.find(item.value<ObjectId>());
+        it != itemid_to_token_.end()) {
+      return DataItem(it->second);
+    }
     return item;
   }
 
   absl::StatusOr<DataSliceImpl> GetValues(const DataSliceImpl& items,
                                           const DataItem& schema) final {
-    return items;
+    if (itemid_to_token_.empty() || !schema.is_itemid_schema()) {
+      return items;
+    }
+    return AbstractVisitor::GetValues(items, schema);
   }
 
   absl::StatusOr<DataSliceImpl> GetValues(const DataSliceImpl& items,
                                           const DataSliceImpl& schemas) final {
-    return items;
+    if (itemid_to_token_.empty()) {
+      return items;
+    }
+    return AbstractVisitor::GetValues(items, schemas);
   }
 
   // Result of FindAndStoreClass.
@@ -187,19 +199,9 @@ class ToPyVisitor : public internal::AbstractVisitor {
     }
 
     DCHECK_NE(transition_key->type, TransitionType::kDictKey);
-    absl::string_view attr_name;
-    if (transition_key->type == TransitionType::kAttributeName) {
-      DCHECK(transition_key->value.holds_value<arolla::Text>());
-      attr_name = transition_key->value.value<arolla::Text>().view();
-    } else if (transition_key->type == TransitionType::kListItem) {
-      attr_name = schema::kListItemsSchemaAttr;
-    } else if (transition_key->type == TransitionType::kDictValue) {
-      if (transition_key->value.holds_value<arolla::Text>()) {
-        attr_name = transition_key->value.value<arolla::Text>().view();
-      } else {
-        attr_name = schema::kDictValuesSchemaAttr;
-      }
-    } else {
+    std::optional<absl::string_view> attr_name =
+        GetTransitionAttrName(*transition_key);
+    if (!attr_name.has_value()) {
       // Other transition types (e.g. kSchemaAttributeName, kObjectSchema,
       // kSchema, etc.) do not correspond to attributes in Python dataclasses.
       // If the class for this object was already computed (e.g. during a
@@ -218,7 +220,7 @@ class ToPyVisitor : public internal::AbstractVisitor {
 
     ASSIGN_OR_RETURN(
         std::optional<DataClassesUtil::FieldTypeDescriptor> field_type,
-        GetChildClass(parent_class, attr_name));
+        GetChildClass(parent_class, *attr_name));
     if (!field_type.has_value()) {
       return FindAndStoreClassResult::kIgnored;
     }
@@ -240,14 +242,21 @@ class ToPyVisitor : public internal::AbstractVisitor {
                : FindAndStoreClassResult::kUnspecifiedClass;
   }
 
-  // All the traversed items share the same token, which is passed to
-  // PrevisitItem of their children as `from_item`. It is only used to look up
-  // the class of the parent, which is the same for items previsited together.
+  // Returns a slice of tokens aligned with `ds`: a missing token skips further
+  // traversal of that item, while a present token continues traversal and is
+  // passed as `from_item` to PrevisitItem of its children. All traversed items
+  // share the same token, since it is only used to look up the parent's Python
+  // class (identical for items previsited together).
   absl::StatusOr<DataSliceImpl> PrevisitSlice(
       const DataSliceImpl& ds, const DataItem& schema,
       const std::optional<TransitionKey>& transition_key,
       const DataItem& parent_token) final {
     arolla::python::YieldPyGIL();
+    if (schema.is_itemid_schema()) {
+      RETURN_IF_ERROR(
+          PrevisitItemIdSlice(ds, schema, transition_key, parent_token));
+      return DataSliceImpl::CreateEmptyAndUnknownType(ds.size());
+    }
     if (transition_key.has_value()) {
       if (transition_key->type == TransitionType::kSchemaAttributeName &&
           schema == schema::kObject) {
@@ -255,9 +264,6 @@ class ToPyVisitor : public internal::AbstractVisitor {
         return DataSliceImpl::CreateEmptyAndUnknownType(ds.size());
       }
       if (transition_key->type == TransitionType::kDictKey) {
-        if (schema.is_itemid_schema()) {
-          return absl::InvalidArgumentError(kItemIdNotSupportedError);
-        }
         return absl::InvalidArgumentError(kUnsupportedDictKeyError);
       }
     }
@@ -660,12 +666,92 @@ class ToPyVisitor : public internal::AbstractVisitor {
   }
 
  private:
+  // Maps a data transition key to the child attribute name used by
+  // `GetChildClass`, or returns nullopt for non-data transitions (e.g.
+  // kSchemaAttributeName, kObjectSchema, kSchema).
+  static std::optional<absl::string_view> GetTransitionAttrName(
+      const TransitionKey& key) {
+    switch (key.type) {
+      case TransitionType::kAttributeName:
+        DCHECK(key.value.holds_value<arolla::Text>());
+        return key.value.value<arolla::Text>().view();
+      case TransitionType::kListItem:
+        return schema::kListItemsSchemaAttr;
+      case TransitionType::kDictKey:
+        return schema::kDictKeysSchemaAttr;
+      case TransitionType::kDictValue:
+        return key.value.holds_value<arolla::Text>()
+                   ? key.value.value<arolla::Text>().view()
+                   : schema::kDictValuesSchemaAttr;
+      default:
+        return std::nullopt;
+    }
+  }
+
+  // Validates `output_class` compatibility for an ITEMID slice and registers
+  // fresh synthetic ObjectId tokens for its present items in `itemid_to_token_`
+  // and `converted_object_cache_` (never colliding with input ObjectIds).
+  absl::Status PrevisitItemIdSlice(
+      const DataSliceImpl& ds, const DataItem& schema,
+      const std::optional<TransitionKey>& transition_key,
+      const DataItem& parent_token) {
+    // Root ITEMID slices are handled directly in ToPyImplInternal.
+    DCHECK(transition_key.has_value() &&
+           transition_key->type != TransitionType::kSliceItem);
+    if (output_class_descriptor_.has_value()) {
+      std::optional<absl::string_view> attr_name =
+          GetTransitionAttrName(*transition_key);
+      if (!attr_name.has_value()) {
+        // Non-data transition (e.g. schema metadata); not converted in Visit*.
+        return absl::OkStatus();
+      }
+      ASSIGN_OR_RETURN(PyObject * parent_class, GetCachedClass(parent_token));
+      if (transition_key->type == TransitionType::kDictKey) {
+        ASSIGN_OR_RETURN(bool is_dict_target,
+                         IsDictTargetForDictInput(parent_class));
+        if (!is_dict_target) {
+          // Defer to VisitDict's non-string-key error for dataclass target.
+          return absl::OkStatus();
+        }
+      }
+      ASSIGN_OR_RETURN(
+          std::optional<DataClassesUtil::FieldTypeDescriptor> field_type,
+          GetChildClass(parent_class, *attr_name));
+      if (!field_type.has_value()) {
+        // Ignored field in output_class; skip registration.
+        return absl::OkStatus();
+      }
+      if (HasConcreteType(field_type)) {
+        return absl::InvalidArgumentError(
+            "itemid is only supported with Any output type");
+      }
+    }
+    absl::Status status;
+    ds.values<ObjectId>().ForEachPresent([&](int64_t, ObjectId orig_id) {
+      if (!status.ok()) {
+        return;
+      }
+      auto [it, inserted] = itemid_to_token_.try_emplace(orig_id);
+      if (inserted) {
+        ObjectId token = internal::AllocateSingleObject();
+        status = CacheLeafDataItem(DataItem(orig_id), schema, /*db=*/nullptr,
+                                   converted_object_cache_[token].obj);
+        it->second = token;
+      }
+    });
+    return status;
+  }
+
+  // Wraps `item` with `schema` and `db` as a Python `DataItem` and stores it
+  // in `cached_obj` if not already populated. Used for unconverted leaf items
+  // (`max_depth`, `__to_py_as_data_item__`, and `ITEMID`).
   absl::Status CacheLeafDataItem(const DataItem& item, const DataItem& schema,
+                                 const DataBagPtr& db,
                                  PyObjectPtr& cached_obj) {
     if (cached_obj != nullptr) {
       return absl::OkStatus();
     }
-    ASSIGN_OR_RETURN(DataSlice ds, DataSlice::Create(item, schema, db_));
+    ASSIGN_OR_RETURN(DataSlice ds, DataSlice::Create(item, schema, db));
     ASSIGN_OR_RETURN(cached_obj, WrapDataSliceWithErrorCheck(std::move(ds)));
     return absl::OkStatus();
   }
@@ -705,7 +791,7 @@ class ToPyVisitor : public internal::AbstractVisitor {
 
     if (should_not_be_converted) {
       RETURN_IF_ERROR(CacheLeafDataItem(
-          item, schema, converted_object_cache_[object_id].obj));
+          item, schema, db_, converted_object_cache_[object_id].obj));
       // This ItemId will not be further traversed.
       return false;
     }
@@ -724,13 +810,13 @@ class ToPyVisitor : public internal::AbstractVisitor {
       if (entry.target_class != nullptr && !from_object_schema) {
         return MultipleSchemasError(item);
       }
-      RETURN_IF_ERROR(CacheLeafDataItem(item, schema, entry.obj));
+      RETURN_IF_ERROR(CacheLeafDataItem(item, schema, db_, entry.obj));
       has_as_data_item_objects_ = true;
       return false;
     }
-    if (schema.is_itemid_schema()) {
-      return absl::InvalidArgumentError(kItemIdNotSupportedError);
-    }
+    // ITEMID slices return early in PrevisitSlice, and PrevisitObjectSchemas
+    // only passes concrete object schemas (never kItemId).
+    DCHECK(!schema.is_itemid_schema());
     if (!schema.is_struct_schema()) {
       return true;
     }
@@ -944,6 +1030,7 @@ class ToPyVisitor : public internal::AbstractVisitor {
     arolla::python::PyObjectPtr absl_nullable target_class;
   };
   absl::flat_hash_map<ObjectId, ConvertedObjectEntry> converted_object_cache_;
+  absl::flat_hash_map<ObjectId, ObjectId> itemid_to_token_;
   absl::flat_hash_map<ObjectId, bool> as_data_item_schema_cache_;
 
   // Cache for Python classes that are accessed by path.
@@ -984,17 +1071,14 @@ PyObject* absl_nullable ToPyImplInternal(
         dataclasses_util.MaybeDecayOptional(PyObjectPtr::NewRef(output_class)),
         arolla::python::SetPyErrFromStatus(_));
   }
-  if (ds.IsEmpty() || bag == nullptr ||
+  if (ds.IsEmpty() || bag == nullptr || ds.GetSchemaImpl().is_itemid_schema() ||
       GetNarrowedSchema(ds).is_primitive_schema()) {
-    if (!ds.IsEmpty() && ds.GetSchemaImpl().is_itemid_schema()) {
-      arolla::python::SetPyErrFromStatus(
-          absl::InvalidArgumentError(kItemIdNotSupportedError));
-      return nullptr;
-    }
-    ASSIGN_OR_RETURN(PyObjectPtr res,
-                     PyObjectFromDataSlice(ds, /*optional_converter=*/nullptr,
-                                           std::move(output_class_descriptor)),
-                     arolla::python::SetPyErrFromStatus(_));
+    ASSIGN_OR_RETURN(
+        PyObjectPtr res,
+        PyObjectFromDataSlice(
+            ds.GetSchemaImpl().is_itemid_schema() ? ds.WithBag(nullptr) : ds,
+            /*optional_converter=*/nullptr, std::move(output_class_descriptor)),
+        arolla::python::SetPyErrFromStatus(_));
     return res.release();
   }
   const DataSlice& schema = ds.GetSchema();
@@ -1042,7 +1126,8 @@ PyObject* absl_nullable ToPyImpl(const DataSlice& ds, int max_depth,
   // If the bag is null, we don't need to extract anything, since there are
   // no objects to convert, and the extraction operation below will fail.
   // Otherwise we use extract only to limit the depth.
-  if (ds.GetBag() == nullptr || output_class != Py_None || max_depth == -1) {
+  if (ds.GetBag() == nullptr || ds.GetSchemaImpl().is_itemid_schema() ||
+      output_class != Py_None || max_depth == -1) {
     return ToPyImplInternal(ds, ds.GetBag(), obj_as_dict, include_missing_attrs,
                             objects_not_to_convert, output_class);
   }

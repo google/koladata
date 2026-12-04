@@ -222,6 +222,10 @@ absl::StatusOr<PyObjectPtr> PyObjectFromDataItem(
     PyObjectPtr res;
     if constexpr (std::is_same_v<T, internal::ObjectId>) {
       if (HasConcreteType(output_class_descriptor)) {
+        if (schema.is_itemid_schema()) {
+          return absl::InvalidArgumentError(
+              "itemid is only supported with Any output type");
+        }
         return absl::InvalidArgumentError(
             "object_id is not supported with output_primitive_type");
       }
