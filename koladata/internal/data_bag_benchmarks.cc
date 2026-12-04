@@ -1095,6 +1095,89 @@ void BM_OverwritingMergeUpdateChain_DictsUpdatingKeys(benchmark::State& state) {
 }
 BENCHMARK(BM_OverwritingMergeUpdateChain_DictsUpdatingKeys)->Arg(1)->Arg(20);
 
+void BM_OverwritingMergeUpdate_SparseLists(benchmark::State& state) {
+  int64_t alloc_size = state.range(0);
+  auto lists = DataSliceImpl::ObjectsFromAllocation(AllocateLists(alloc_size),
+                                                    alloc_size);
+  auto objs = DataSliceImpl::AllocateEmptyObjects(alloc_size);
+  auto db = DataBagImpl::CreateEmptyDatabag();
+  CHECK_OK(db->AppendToList(lists, objs));
+  auto fork = db->PartiallyPersistentFork();
+  CHECK_OK(fork->AppendToList(lists[0], DataItem(42)));
+
+  for (auto _ : state) {
+    benchmark::DoNotOptimize(db);
+    benchmark::DoNotOptimize(fork);
+    auto update = db->CreateOverwritingMergeUpdate(*fork);
+    CHECK_OK(update);
+    benchmark::DoNotOptimize(std::move(update));
+  }
+}
+BENCHMARK(BM_OverwritingMergeUpdate_SparseLists)->Arg(1000);
+
+void BM_OverwritingMergeUpdate_SparseDicts(benchmark::State& state) {
+  int64_t alloc_size = state.range(0);
+  auto dicts = DataSliceImpl::ObjectsFromAllocation(AllocateDicts(alloc_size),
+                                                    alloc_size);
+  auto objs = DataSliceImpl::AllocateEmptyObjects(alloc_size);
+  auto db = DataBagImpl::CreateEmptyDatabag();
+  auto init_keys = DataSliceImpl::Create(alloc_size, DataItem(1));
+  CHECK_OK(db->SetInDict(dicts, init_keys, objs));
+  auto fork = db->PartiallyPersistentFork();
+  CHECK_OK(fork->SetInDict(dicts[0], DataItem(2), DataItem(42)));
+
+  for (auto _ : state) {
+    benchmark::DoNotOptimize(db);
+    benchmark::DoNotOptimize(fork);
+    auto update = db->CreateOverwritingMergeUpdate(*fork);
+    CHECK_OK(update);
+    benchmark::DoNotOptimize(std::move(update));
+  }
+}
+BENCHMARK(BM_OverwritingMergeUpdate_SparseDicts)->Arg(1000);
+
+void BM_OverwritingMergeUpdate_SparseBigAllocOverDense(
+    benchmark::State& state) {
+  int64_t alloc_size = state.range(0);
+  auto objs = DataSliceImpl::AllocateEmptyObjects(alloc_size);
+  auto db = DataBagImpl::CreateEmptyDatabag();
+  CHECK_OK(db->SetAttr(objs, "a", objs));
+  auto fork = db->PartiallyPersistentFork();
+  CHECK_OK(fork->SetAttr(objs[0], "a", DataItem(42)));
+
+  for (auto _ : state) {
+    benchmark::DoNotOptimize(db);
+    benchmark::DoNotOptimize(fork);
+    auto update = db->CreateOverwritingMergeUpdate(*fork);
+    CHECK_OK(update);
+    benchmark::DoNotOptimize(std::move(update));
+  }
+}
+BENCHMARK(BM_OverwritingMergeUpdate_SparseBigAllocOverDense)->Arg(1000);
+
+void BM_OverwritingMergeUpdate_SparseBigAllocOverSparse(
+    benchmark::State& state) {
+  int64_t alloc_size = state.range(0);
+  auto objs = DataSliceImpl::AllocateEmptyObjects(alloc_size);
+  auto db = DataBagImpl::CreateEmptyDatabag();
+  // Populate 1% of the allocation (below the 1/64 sparsity threshold) so the
+  // base stays in SparseSource.
+  for (int64_t i = 0; i < alloc_size / 100; ++i) {
+    CHECK_OK(db->SetAttr(objs[i], "a", DataItem(i)));
+  }
+  auto fork = db->PartiallyPersistentFork();
+  CHECK_OK(fork->SetAttr(objs[0], "a", DataItem(42)));
+
+  for (auto _ : state) {
+    benchmark::DoNotOptimize(db);
+    benchmark::DoNotOptimize(fork);
+    auto update = db->CreateOverwritingMergeUpdate(*fork);
+    CHECK_OK(update);
+    benchmark::DoNotOptimize(std::move(update));
+  }
+}
+BENCHMARK(BM_OverwritingMergeUpdate_SparseBigAllocOverSparse)->Arg(10000);
+
 template <typename OverwriteOrSet>
 void BM_SetSchemaFields(benchmark::State& state) {
   int64_t alloc_size = state.range(0);
