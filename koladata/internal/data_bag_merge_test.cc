@@ -1823,5 +1823,205 @@ TEST(DataBagTest, MergeSparseBigAllocIntoUnmodifiedForkAndOverwritingUpdate) {
   EXPECT_THAT(parent->GetAttr(obj(4), "a"), IsOkAndHolds(DataItem()));
 }
 
+TEST(DataBagTest, OverwritingMergeUpdateOnlyOverwrittenLists) {
+  constexpr int64_t kSize = 50;
+  AllocationId alloc = AllocateLists(kSize);
+  auto lists = DataSliceImpl::ObjectsFromAllocation(alloc, kSize);
+
+  auto db = DataBagImpl::CreateEmptyDatabag();
+  for (int64_t i = 0; i < kSize; ++i) {
+    ASSERT_OK(db->AppendToList(lists[i], DataItem(i)));
+  }
+
+  {
+    SCOPED_TRACE("sparse fork modifying 1 list");
+    auto fork = db->PartiallyPersistentFork();
+    ASSERT_OK(fork->AppendToList(lists[3], DataItem(999)));
+
+    ASSERT_OK_AND_ASSIGN(auto update, db->CreateOverwritingMergeUpdate(*fork));
+    auto expected_update = DataBagImpl::CreateEmptyDatabag();
+    ASSERT_OK(expected_update->AppendToList(lists[3], DataItem(3)));
+    ASSERT_OK(expected_update->AppendToList(lists[3], DataItem(999)));
+    EXPECT_THAT(update, DataBagEqual(expected_update));
+  }
+
+  {
+    SCOPED_TRACE("dense fork modifying subset of lists");
+    auto fork = db->PartiallyPersistentFork();
+    // Touch >30% of lists to force Array mode in `fork`.
+    for (int64_t i = 0; i < 20; ++i) {
+      ASSERT_OK(fork->AppendToList(lists[i], DataItem(100 + i)));
+    }
+    ASSERT_OK_AND_ASSIGN(auto dense_update,
+                         db->CreateOverwritingMergeUpdate(*fork));
+    auto expected_dense_update = DataBagImpl::CreateEmptyDatabag();
+    for (int64_t i = 0; i < 20; ++i) {
+      ASSERT_OK(expected_dense_update->AppendToList(lists[i], DataItem(i)));
+      ASSERT_OK(
+          expected_dense_update->AppendToList(lists[i], DataItem(100 + i)));
+    }
+    EXPECT_THAT(dense_update, DataBagEqual(expected_dense_update));
+
+    auto fork2 = fork->PartiallyPersistentFork();
+    ASSERT_OK(fork2->AppendToList(lists[42], DataItem(4242)));
+
+    ASSERT_OK_AND_ASSIGN(auto update,
+                         fork->CreateOverwritingMergeUpdate(*fork2));
+    auto expected_update = DataBagImpl::CreateEmptyDatabag();
+    ASSERT_OK(expected_update->AppendToList(lists[42], DataItem(42)));
+    ASSERT_OK(expected_update->AppendToList(lists[42], DataItem(4242)));
+    EXPECT_THAT(update, DataBagEqual(expected_update));
+  }
+
+  {
+    SCOPED_TRACE("cousin forks");
+    auto fork1 = db->PartiallyPersistentFork();
+    ASSERT_OK(fork1->AppendToList(lists[1], DataItem(111)));
+    auto fork2 = db->PartiallyPersistentFork();
+    ASSERT_OK(fork2->AppendToList(lists[2], DataItem(222)));
+
+    ASSERT_OK_AND_ASSIGN(auto update,
+                         fork1->CreateOverwritingMergeUpdate(*fork2));
+    // fork1 modified list 1, fork2 modified list 2; update must overwrite
+    // list 1 back to db's value and update list 2 to fork2's value, without
+    // copying unmodified lists 0, 3..kSize-1.
+    auto expected_update = DataBagImpl::CreateEmptyDatabag();
+    ASSERT_OK(expected_update->AppendToList(lists[1], DataItem(1)));
+    ASSERT_OK(expected_update->AppendToList(lists[2], DataItem(2)));
+    ASSERT_OK(expected_update->AppendToList(lists[2], DataItem(222)));
+    EXPECT_THAT(update, DataBagEqual(expected_update));
+  }
+}
+
+TEST(DataBagTest, OverwritingMergeUpdateOnlyOverwrittenDicts) {
+  constexpr int64_t kSize = 50;
+  AllocationId alloc = AllocateDicts(kSize);
+  auto dicts = DataSliceImpl::ObjectsFromAllocation(alloc, kSize);
+  DataItem k1(1);
+  DataItem k2(2);
+
+  auto db = DataBagImpl::CreateEmptyDatabag();
+  for (int64_t i = 0; i < kSize; ++i) {
+    ASSERT_OK(db->SetInDict(dicts[i], k1, DataItem(i)));
+  }
+
+  {
+    SCOPED_TRACE("sparse fork modifying 1 dict");
+    auto fork = db->PartiallyPersistentFork();
+    ASSERT_OK(fork->SetInDict(dicts[5], k2, DataItem(500)));
+
+    ASSERT_OK_AND_ASSIGN(auto update, db->CreateOverwritingMergeUpdate(*fork));
+    auto expected_update = DataBagImpl::CreateEmptyDatabag();
+    ASSERT_OK(expected_update->SetInDict(dicts[5], k2, DataItem(500)));
+    EXPECT_THAT(update, DataBagEqual(expected_update));
+  }
+
+  {
+    SCOPED_TRACE("dense fork modifying subset of dicts");
+    auto fork = db->PartiallyPersistentFork();
+    for (int64_t i = 0; i < 20; ++i) {
+      ASSERT_OK(fork->SetInDict(dicts[i], k2, DataItem(100 + i)));
+    }
+    ASSERT_OK_AND_ASSIGN(auto dense_update,
+                         db->CreateOverwritingMergeUpdate(*fork));
+    auto expected_dense_update = DataBagImpl::CreateEmptyDatabag();
+    for (int64_t i = 0; i < 20; ++i) {
+      ASSERT_OK(
+          expected_dense_update->SetInDict(dicts[i], k2, DataItem(100 + i)));
+    }
+    EXPECT_THAT(dense_update, DataBagEqual(expected_dense_update));
+
+    auto fork2 = fork->PartiallyPersistentFork();
+    ASSERT_OK(fork2->SetInDict(dicts[42], k2, DataItem(4242)));
+
+    ASSERT_OK_AND_ASSIGN(auto update,
+                         fork->CreateOverwritingMergeUpdate(*fork2));
+    auto expected_update = DataBagImpl::CreateEmptyDatabag();
+    ASSERT_OK(expected_update->SetInDict(dicts[42], k2, DataItem(4242)));
+    EXPECT_THAT(update, DataBagEqual(expected_update));
+  }
+
+  {
+    SCOPED_TRACE("cousin forks");
+    auto fork1 = db->PartiallyPersistentFork();
+    ASSERT_OK(fork1->SetInDict(dicts[1], k1, DataItem(111)));
+    auto fork2 = db->PartiallyPersistentFork();
+    ASSERT_OK(fork2->SetInDict(dicts[2], k2, DataItem(222)));
+
+    ASSERT_OK_AND_ASSIGN(auto update,
+                         fork1->CreateOverwritingMergeUpdate(*fork2));
+    ASSERT_OK(fork1->MergeInplace(
+        *update,
+        MergeOptions{.data_conflict_policy = MergeOptions::kOverwrite}));
+    EXPECT_THAT(fork1->GetFromDict(dicts[1], k1), IsOkAndHolds(DataItem(1)));
+    EXPECT_THAT(fork1->GetFromDict(dicts[2], k2), IsOkAndHolds(DataItem(222)));
+  }
+}
+
+TEST(DataBagTest, OverwritingMergeUpdateOnlyOverwrittenBigAllocEntities) {
+  constexpr int64_t kSize = 100;
+  auto objs = DataSliceImpl::AllocateEmptyObjects(kSize);
+  auto vals_slice = DataSliceImpl::AllocateEmptyObjects(kSize);
+
+  {
+    SCOPED_TRACE("fork over dense source");
+    auto db = DataBagImpl::CreateEmptyDatabag();
+    ASSERT_OK(db->SetAttr(objs, "a", vals_slice));
+
+    auto fork = db->PartiallyPersistentFork();
+    ASSERT_OK(fork->SetAttr(objs[7], "a", DataItem(777)));
+    ASSERT_OK(fork->SetAttr(objs[8], "a", DataItem()));
+
+    ASSERT_OK_AND_ASSIGN(auto update, db->CreateOverwritingMergeUpdate(*fork));
+    auto expected_update = DataBagImpl::CreateEmptyDatabag();
+    ASSERT_OK(expected_update->SetAttr(objs[7], "a", DataItem(777)));
+    ASSERT_OK(expected_update->SetAttr(objs[8], "a", DataItem()));
+    EXPECT_THAT(update, DataBagEqual(expected_update));
+
+    // Also verify applying update to db yields fork's values.
+    ASSERT_OK(db->MergeInplace(
+        *update,
+        MergeOptions{.data_conflict_policy = MergeOptions::kOverwrite}));
+    ASSERT_OK_AND_ASSIGN(auto expected_vals, fork->GetAttr(objs, "a"));
+    EXPECT_THAT(db->GetAttr(objs, "a"),
+                IsOkAndHolds(ElementsAreArray(expected_vals)));
+  }
+
+  {
+    SCOPED_TRACE("fork over sparse source in big alloc");
+    auto db = DataBagImpl::CreateEmptyDatabag();
+    for (int64_t i = 0; i < 10; ++i) {
+      ASSERT_OK(db->SetAttr(objs[i], "a", DataItem(i)));
+    }
+    auto fork = db->PartiallyPersistentFork();
+    ASSERT_OK(fork->SetAttr(objs[3], "a", DataItem(333)));
+
+    ASSERT_OK_AND_ASSIGN(auto update, db->CreateOverwritingMergeUpdate(*fork));
+    auto expected_update = DataBagImpl::CreateEmptyDatabag();
+    ASSERT_OK(expected_update->SetAttr(objs[3], "a", DataItem(333)));
+    EXPECT_THAT(update, DataBagEqual(expected_update));
+  }
+
+  {
+    SCOPED_TRACE("cousin forks over dense source");
+    auto db = DataBagImpl::CreateEmptyDatabag();
+    ASSERT_OK(db->SetAttr(objs, "a", vals_slice));
+
+    auto fork1 = db->PartiallyPersistentFork();
+    ASSERT_OK(fork1->SetAttr(objs[1], "a", DataItem(111)));
+    auto fork2 = db->PartiallyPersistentFork();
+    ASSERT_OK(fork2->SetAttr(objs[2], "a", DataItem(222)));
+
+    ASSERT_OK_AND_ASSIGN(auto update,
+                         fork1->CreateOverwritingMergeUpdate(*fork2));
+    ASSERT_OK(fork1->MergeInplace(
+        *update,
+        MergeOptions{.data_conflict_policy = MergeOptions::kOverwrite}));
+    ASSERT_OK_AND_ASSIGN(auto expected_vals, fork2->GetAttr(objs, "a"));
+    EXPECT_THAT(fork1->GetAttr(objs, "a"),
+                IsOkAndHolds(ElementsAreArray(expected_vals)));
+  }
+}
+
 }  // namespace
 }  // namespace koladata::internal

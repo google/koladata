@@ -324,10 +324,13 @@ class DictVector {
   // inherited from `parent_`.
   int64_t GetOwnedItemCount() const;
 
-  // Returns true if this DictVector and all of its ancestors store dicts in
-  // sparse Map mode without a shared single parent dict.
-  bool IsSparse() const {
-    for (const DictVector* dv = this; dv != nullptr; dv = dv->parent_.get()) {
+  // Returns true if this DictVector and its ancestors (stopping before
+  // `stop_at_parent` if reached) store dicts in sparse Map mode without a
+  // shared single parent dict.
+  bool IsSparse(
+      const DictVector* absl_nullable stop_at_parent = nullptr) const {
+    for (const DictVector* dv = this; dv != nullptr && dv != stop_at_parent;
+         dv = dv->parent_.get()) {
       if (std::holds_alternative<Array>(dv->data_) ||
           dv->single_parent_dict_ptr_ != nullptr) {
         return false;
@@ -337,10 +340,19 @@ class DictVector {
   }
 
   // Calls `callback(size_t index, const Dict& d)` for each present dictionary.
+  // If `stop_at_parent` is provided and is an ancestor of `this` in the
+  // `parent_` chain (with all intermediate vectors in sparse Map mode without
+  // single_parent_dict_), dicts only present in `stop_at_parent` or its
+  // ancestors are skipped.
   // Iteration stops on the first error and returns that status.
   template <typename Callback>
-  absl::Status ForEachDict(Callback&& callback) const {
-    if (!IsSparse()) {
+  absl::Status ForEachDict(
+      Callback&& callback,
+      const DictVector* absl_nullable stop_at_parent = nullptr) const {
+    if (this == stop_at_parent) {
+      return absl::OkStatus();
+    }
+    if (!IsSparse(stop_at_parent)) {
       for (size_t i = 0; i < size_; ++i) {
         const Dict* dict = Get(i);
         if (dict != nullptr) {
@@ -350,7 +362,7 @@ class DictVector {
       return absl::OkStatus();
     }
 
-    if (parent_ == nullptr) {
+    if (parent_ == nullptr || parent_.get() == stop_at_parent) {
       const auto& map = std::get<Map>(data_).map;
       for (const auto& [i, dict] : map) {
         if (!dict.data_.empty() || dict.parent_ != nullptr) {
@@ -361,7 +373,8 @@ class DictVector {
     }
 
     absl::flat_hash_set<size_t> seen;
-    for (const DictVector* dv = this; dv != nullptr; dv = dv->parent_.get()) {
+    for (const DictVector* dv = this; dv != nullptr && dv != stop_at_parent;
+         dv = dv->parent_.get()) {
       const auto& map = std::get<Map>(dv->data_).map;
       for (const auto& [i, dict] : map) {
         if (!seen.insert(i).second) {

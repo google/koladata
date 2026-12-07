@@ -783,5 +783,121 @@ TEST(DataListTest, DataListVectorCreateIfUnset) {
   }
 }
 
+TEST(DataListTest, DataListVectorIsSparse) {
+  auto dense_root = std::make_shared<DataListVector>(10, /*update_size=*/10);
+  EXPECT_FALSE(dense_root->IsSparse());
+  EXPECT_TRUE(dense_root->IsSparse(/*stop_at_parent=*/dense_root.get()));
+
+  auto sparse_root = std::make_shared<DataListVector>(10, /*update_size=*/1);
+  EXPECT_TRUE(sparse_root->IsSparse());
+
+  auto sparse_over_sparse =
+      std::make_shared<DataListVector>(sparse_root, /*update_size=*/1);
+  EXPECT_TRUE(sparse_over_sparse->IsSparse());
+
+  auto sparse_over_dense =
+      std::make_shared<DataListVector>(dense_root, /*update_size=*/1);
+  EXPECT_FALSE(sparse_over_dense->IsSparse());
+  EXPECT_TRUE(sparse_over_dense->IsSparse(/*stop_at_parent=*/dense_root.get()));
+  EXPECT_FALSE(
+      sparse_over_dense->IsSparse(/*stop_at_parent=*/sparse_root.get()));
+
+  auto dense_over_sparse =
+      std::make_shared<DataListVector>(sparse_root, /*update_size=*/10);
+  EXPECT_FALSE(dense_over_sparse->IsSparse());
+  EXPECT_FALSE(
+      dense_over_sparse->IsSparse(/*stop_at_parent=*/sparse_root.get()));
+}
+
+TEST(DataListTest, DataListVectorForEachListStopAtParent) {
+  auto root = std::make_shared<DataListVector>(10, /*update_size=*/10);
+  root->GetMutable(0).Insert(0, 100);
+  root->GetMutable(2).Insert(0, 200);
+  EXPECT_FALSE(DataListVectorTestFriend::is_map_mode(*root));
+
+  auto mid = std::make_shared<DataListVector>(root, /*update_size=*/1);
+  EXPECT_TRUE(DataListVectorTestFriend::is_map_mode(*mid));
+  mid->GetMutable(5).Insert(0, 500);
+
+  auto leaf = std::make_shared<DataListVector>(mid, /*update_size=*/1);
+  EXPECT_TRUE(DataListVectorTestFriend::is_map_mode(*leaf));
+  leaf->GetMutable(7).Insert(0, 700);
+
+  {
+    SCOPED_TRACE("stop_at_parent == this visits nothing (array and map mode)");
+    std::vector<size_t> visited;
+    EXPECT_OK(root->ForEachList(
+        [&](size_t idx, const DataList&) {
+          visited.push_back(idx);
+          return absl::OkStatus();
+        },
+        /*stop_at_parent=*/root.get()));
+    EXPECT_THAT(visited, testing::IsEmpty());
+
+    auto sparse_root = std::make_shared<DataListVector>(10, /*update_size=*/1);
+    sparse_root->GetMutable(1).Insert(0, 10);
+    EXPECT_OK(sparse_root->ForEachList(
+        [&](size_t idx, const DataList&) {
+          visited.push_back(idx);
+          return absl::OkStatus();
+        },
+        /*stop_at_parent=*/sparse_root.get()));
+    EXPECT_THAT(visited, testing::IsEmpty());
+  }
+
+  {
+    SCOPED_TRACE("stop at direct parent in map mode");
+    std::vector<size_t> visited;
+    EXPECT_OK(leaf->ForEachList(
+        [&](size_t idx, const DataList&) {
+          visited.push_back(idx);
+          return absl::OkStatus();
+        },
+        /*stop_at_parent=*/mid.get()));
+    EXPECT_THAT(visited, UnorderedElementsAre(7));
+  }
+
+  {
+    SCOPED_TRACE("stop at ancestor across multiple map layers");
+    std::vector<size_t> visited;
+    EXPECT_OK(leaf->ForEachList(
+        [&](size_t idx, const DataList&) {
+          visited.push_back(idx);
+          return absl::OkStatus();
+        },
+        /*stop_at_parent=*/root.get()));
+    EXPECT_THAT(visited, UnorderedElementsAre(5, 7));
+  }
+
+  {
+    SCOPED_TRACE("stop_at_parent not in chain falls back to full iteration");
+    auto cousin = std::make_shared<DataListVector>(root, /*update_size=*/1);
+    std::vector<size_t> visited;
+    EXPECT_OK(leaf->ForEachList(
+        [&](size_t idx, const DataList&) {
+          visited.push_back(idx);
+          return absl::OkStatus();
+        },
+        /*stop_at_parent=*/cousin.get()));
+    EXPECT_THAT(visited, UnorderedElementsAre(0, 2, 5, 7));
+  }
+
+  {
+    SCOPED_TRACE("intermediate array mode still visits all");
+    auto dense_mid = std::make_shared<DataListVector>(root, /*update_size=*/10);
+    dense_mid->GetMutable(5).Insert(0, 500);
+    auto sparse_leaf =
+        std::make_shared<DataListVector>(dense_mid, /*update_size=*/1);
+    sparse_leaf->GetMutable(7).Insert(0, 700);
+    std::vector<size_t> visited;
+    EXPECT_OK(sparse_leaf->ForEachList(
+        [&](size_t idx, const DataList&) {
+          visited.push_back(idx);
+          return absl::OkStatus();
+        },
+        /*stop_at_parent=*/root.get()));
+    EXPECT_THAT(visited, UnorderedElementsAre(0, 2, 5, 7));
+  }
+}
 }  // namespace
 }  // namespace koladata::internal

@@ -1066,5 +1066,138 @@ TEST(DictTest, DictVectorGetOrEmpty) {
   }
 }
 
+TEST(DictTest, DictVectorIsSparse) {
+  auto dense_root = std::make_shared<DictVector>(10, /*update_size=*/10);
+  EXPECT_FALSE(dense_root->IsSparse());
+  EXPECT_TRUE(dense_root->IsSparse(/*stop_at_parent=*/dense_root.get()));
+
+  auto sparse_root = std::make_shared<DictVector>(10, /*update_size=*/1);
+  EXPECT_TRUE(sparse_root->IsSparse());
+
+  auto sparse_over_sparse =
+      std::make_shared<DictVector>(sparse_root, /*update_size=*/1);
+  EXPECT_TRUE(sparse_over_sparse->IsSparse());
+
+  auto sparse_over_dense =
+      std::make_shared<DictVector>(dense_root, /*update_size=*/1);
+  EXPECT_FALSE(sparse_over_dense->IsSparse());
+  EXPECT_TRUE(sparse_over_dense->IsSparse(/*stop_at_parent=*/dense_root.get()));
+  EXPECT_FALSE(
+      sparse_over_dense->IsSparse(/*stop_at_parent=*/sparse_root.get()));
+
+  auto single_parent = std::make_shared<Dict>();
+  single_parent->Set(DataItem(1), DataItem(100));
+  auto sp_root =
+      std::make_shared<DictVector>(10, single_parent, /*update_size=*/1);
+  EXPECT_FALSE(sp_root->IsSparse());
+  auto sparse_over_sp =
+      std::make_shared<DictVector>(sp_root, /*update_size=*/1);
+  EXPECT_FALSE(sparse_over_sp->IsSparse());
+  EXPECT_TRUE(sparse_over_sp->IsSparse(/*stop_at_parent=*/sp_root.get()));
+}
+
+TEST(DictTest, DictVectorForEachDictStopAtParent) {
+  auto root = std::make_shared<DictVector>(10, /*update_size=*/10);
+  root->GetMutable(0).Set(1, DataItem(100));
+  root->GetMutable(2).Set(1, DataItem(200));
+  EXPECT_FALSE(DictVectorTestFriend::is_map_mode(*root));
+
+  auto mid = std::make_shared<DictVector>(root, /*update_size=*/1);
+  EXPECT_TRUE(DictVectorTestFriend::is_map_mode(*mid));
+  mid->GetMutable(5).Set(1, DataItem(500));
+
+  auto leaf = std::make_shared<DictVector>(mid, /*update_size=*/1);
+  EXPECT_TRUE(DictVectorTestFriend::is_map_mode(*leaf));
+  leaf->GetMutable(7).Set(1, DataItem(700));
+
+  {
+    SCOPED_TRACE("stop_at_parent == this visits nothing (array and map mode)");
+    std::vector<size_t> visited;
+    EXPECT_OK(root->ForEachDict(
+        [&](size_t idx, const Dict&) {
+          visited.push_back(idx);
+          return absl::OkStatus();
+        },
+        /*stop_at_parent=*/root.get()));
+    EXPECT_THAT(visited, testing::IsEmpty());
+
+    auto sparse_root = std::make_shared<DictVector>(10, /*update_size=*/1);
+    sparse_root->GetMutable(1).Set(1, DataItem(10));
+    EXPECT_OK(sparse_root->ForEachDict(
+        [&](size_t idx, const Dict&) {
+          visited.push_back(idx);
+          return absl::OkStatus();
+        },
+        /*stop_at_parent=*/sparse_root.get()));
+    EXPECT_THAT(visited, testing::IsEmpty());
+  }
+
+  {
+    SCOPED_TRACE("stop at direct parent in map mode");
+    std::vector<size_t> visited;
+    EXPECT_OK(leaf->ForEachDict(
+        [&](size_t idx, const Dict&) {
+          visited.push_back(idx);
+          return absl::OkStatus();
+        },
+        /*stop_at_parent=*/mid.get()));
+    EXPECT_THAT(visited, UnorderedElementsAre(7));
+  }
+
+  {
+    SCOPED_TRACE("stop at ancestor across multiple map layers");
+    std::vector<size_t> visited;
+    EXPECT_OK(leaf->ForEachDict(
+        [&](size_t idx, const Dict&) {
+          visited.push_back(idx);
+          return absl::OkStatus();
+        },
+        /*stop_at_parent=*/root.get()));
+    EXPECT_THAT(visited, UnorderedElementsAre(5, 7));
+  }
+
+  {
+    SCOPED_TRACE("stop_at_parent not in chain falls back to full iteration");
+    auto cousin = std::make_shared<DictVector>(root, /*update_size=*/1);
+    std::vector<size_t> visited;
+    EXPECT_OK(leaf->ForEachDict(
+        [&](size_t idx, const Dict&) {
+          visited.push_back(idx);
+          return absl::OkStatus();
+        },
+        /*stop_at_parent=*/cousin.get()));
+    EXPECT_THAT(visited, UnorderedElementsAre(0, 2, 5, 7));
+  }
+
+  {
+    SCOPED_TRACE("single_parent_dict with stop_at_parent");
+    auto single_parent = std::make_shared<Dict>();
+    single_parent->Set(DataItem(1), DataItem(100));
+    auto sp_root =
+        std::make_shared<DictVector>(10, single_parent, /*update_size=*/1);
+    auto sp_leaf = std::make_shared<DictVector>(sp_root, /*update_size=*/1);
+    sp_leaf->GetMutable(3).Set(2, DataItem(300));
+
+    std::vector<size_t> visited;
+    EXPECT_OK(sp_leaf->ForEachDict(
+        [&](size_t idx, const Dict&) {
+          visited.push_back(idx);
+          return absl::OkStatus();
+        },
+        /*stop_at_parent=*/sp_root.get()));
+    EXPECT_THAT(visited, UnorderedElementsAre(3));
+
+    visited.clear();
+    auto cousin = std::make_shared<DictVector>(10, /*update_size=*/1);
+    EXPECT_OK(sp_leaf->ForEachDict(
+        [&](size_t idx, const Dict&) {
+          visited.push_back(idx);
+          return absl::OkStatus();
+        },
+        /*stop_at_parent=*/cousin.get()));
+    EXPECT_THAT(visited, ElementsAre(0, 1, 2, 3, 4, 5, 6, 7, 8, 9));
+  }
+}
+
 }  // namespace
 }  // namespace koladata::internal

@@ -942,13 +942,34 @@ class DataBagImpl : public arolla::RefcountedBase {
       absl::FunctionRef<absl::Status(absl::string_view, ConstSparseSourceArray,
                                      ConstSparseSourceArray)>
           callback) const;
-  absl::Status MergeBigAllocImpl(
-      const DataBagImpl& other, const MergeOptions& options,
-      absl::FunctionRef<SourceCollection&(AllocationId, absl::string_view)>
-          get_this_collection) const;
+
+  // Sources for a single big-alloc `(alloc, attr_name)` pair whose data in
+  // `other` differs from `this`.
+  struct BigAllocNewData {
+    // The DataBagImpl in `other`'s parent chain owning
+    // `other_source_collection`.
+    const DataBagImpl& other_db;
+    AllocationId alloc;
+    absl::string_view attr_name;
+    const SourceCollection& other_source_collection;
+    ConstDenseSourceArray this_dense_sources;
+    ConstSparseSourceArray this_sparse_sources;
+    ConstDenseSourceArray other_dense_sources;
+    ConstSparseSourceArray other_sparse_sources;
+  };
+  absl::Status IterateOverBigAllocsWithNewData(
+      const DataBagImpl& other,
+      absl::FunctionRef<absl::Status(BigAllocNewData)> callback) const;
+  // Merges `data` from `other` into `this_collection` according to `options`.
+  absl::Status MergeBigAllocCollection(const DataBagImpl& other,
+                                       const BigAllocNewData& data,
+                                       const MergeOptions& options,
+                                       SourceCollection& this_collection) const;
+
   absl::Status IterateOverListsWithNewData(
       const DataBagImpl& other,
-      absl::FunctionRef<absl::Status(AllocationId, const DataListVector&)>
+      absl::FunctionRef<absl::Status(AllocationId, const DataListVector*,
+                                     const DataListVector&)>
           callback) const;
   absl::Status IterateOverDictsWithNewData(
       const DataBagImpl& other,

@@ -388,20 +388,32 @@ class DataListVector {
   // excluding unmodified lists inherited from `parent_`.
   int64_t GetOwnedItemCount() const;
 
-  // Calls `callback(size_t index, const DataList& list)` for each present list.
-  // Iteration stops on the first error and returns that status.
-  template <typename Callback>
-  absl::Status ForEachList(Callback&& callback) const {
-    bool dense_iteration = false;
-    for (const DataListVector* dlv = this; dlv != nullptr;
-         dlv = dlv->parent_.get()) {
+  // Returns true if this DataListVector and its ancestors (stopping before
+  // `stop_at_parent` if reached) store lists in sparse Map mode.
+  bool IsSparse(
+      const DataListVector* absl_nullable stop_at_parent = nullptr) const {
+    for (const DataListVector* dlv = this;
+         dlv != nullptr && dlv != stop_at_parent; dlv = dlv->parent_.get()) {
       if (std::holds_alternative<Array>(dlv->data_)) {
-        dense_iteration = true;
-        break;
+        return false;
       }
     }
+    return true;
+  }
 
-    if (dense_iteration) {
+  // Calls `callback(size_t index, const DataList& list)` for each present list.
+  // If `stop_at_parent` is provided and is an ancestor of `this` in the
+  // `parent_` chain, lists only present in `stop_at_parent` or its ancestors
+  // may be skipped.
+  // Iteration stops on the first error and returns that status.
+  template <typename Callback>
+  absl::Status ForEachList(
+      Callback&& callback,
+      const DataListVector* absl_nullable stop_at_parent = nullptr) const {
+    if (this == stop_at_parent) {
+      return absl::OkStatus();
+    }
+    if (!IsSparse(stop_at_parent)) {
       for (size_t i = 0; i < size_; ++i) {
         const DataList* list = Get(i);
         if (list != nullptr) {
@@ -411,7 +423,7 @@ class DataListVector {
       return absl::OkStatus();
     }
 
-    if (parent_ == nullptr) {
+    if (parent_ == nullptr || parent_.get() == stop_at_parent) {
       const auto& map = std::get<Map>(data_).map;
       for (const auto& [i, list] : map) {
         RETURN_IF_ERROR(callback(i, list));
@@ -420,8 +432,8 @@ class DataListVector {
     }
 
     absl::flat_hash_set<size_t> seen;
-    for (const DataListVector* dlv = this; dlv != nullptr;
-         dlv = dlv->parent_.get()) {
+    for (const DataListVector* dlv = this;
+         dlv != nullptr && dlv != stop_at_parent; dlv = dlv->parent_.get()) {
       const auto& map = std::get<Map>(dlv->data_).map;
       for (const auto& [i, list] : map) {
         if (!seen.insert(i).second) {

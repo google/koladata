@@ -3693,10 +3693,9 @@ absl::Status DataBagImpl::AddSmallAllocOverwritingUpdate(
       });
 }
 
-absl::Status DataBagImpl::MergeBigAllocImpl(
-    const DataBagImpl& other, const MergeOptions& options,
-    absl::FunctionRef<SourceCollection&(AllocationId, absl::string_view)>
-        get_this_collection) const {
+absl::Status DataBagImpl::IterateOverBigAllocsWithNewData(
+    const DataBagImpl& other,
+    absl::FunctionRef<absl::Status(BigAllocNewData)> callback) const {
   absl::flat_hash_set<SourceKey> used_keys;
   const DataBagImpl* this_non_pristine = GetNonPristineBag();
   for (const DataBagImpl* other_db = &other;
@@ -3724,112 +3723,126 @@ absl::Status DataBagImpl::MergeBigAllocImpl(
         continue;
       }
 
-      SourceCollection& this_collection = get_this_collection(alloc, attr_name);
-
-      if (this_dense_sources.empty() && this_sparse_sources.empty()) {
-        this_collection.lookup_parent = false;
-        if (!other_dense_sources.empty()) {
-          DCHECK_EQ(other_dense_sources.size(), 1);
-          SourceCollection other_source_collection_copy =
-              other_source_collection;
-          if (other_source_collection_copy.mutable_dense_source != nullptr) {
-            other_source_collection_copy.const_dense_source =
-                other_source_collection_copy.mutable_dense_source;
-            other_source_collection_copy.mutable_dense_source = nullptr;
-          }
-          DCHECK(other_source_collection_copy.const_dense_source != nullptr);
-          // Merge sparse and dense sources into single mutable dense source.
-          // We want to avoid references into data from a different DataBag.
-          // In case single dense source is immutable, it is fine to share it
-          // across DataBags.
-          if (!other_sparse_sources.empty() ||
-              (other_source_collection_copy.const_dense_source->IsMutable() &&
-               !other.IsFrozen())) {
-            RETURN_IF_ERROR(other_db->CreateMutableDenseSource(
-                other_source_collection_copy, alloc, attr_name,
-                // QType is not needed if dense source is present
-                nullptr, alloc.Capacity()));
-          }
-          this_collection = other_source_collection_copy;
-          continue;
-        }
-        this_collection.mutable_sparse_source =
-            MergeToMutableSparseSource(other_sparse_sources);
-        DCHECK(!this_collection.lookup_parent);
-        continue;
-      }
-
-      if (!this_dense_sources.empty()) {
-        if (this_collection.mutable_dense_source == nullptr) {
-          RETURN_IF_ERROR(CreateMutableDenseSource(
-              this_collection, alloc, attr_name,
-              // QType is not needed if dense source is present
-              nullptr, this_dense_sources.front()->size()));
-        }
-        DCHECK(this_collection.mutable_dense_source != nullptr);
-        DCHECK(this_collection.mutable_sparse_source == nullptr);
-        DCHECK(!this_collection.lookup_parent);
-        if (other_dense_sources.empty()) {
-          RETURN_IF_ERROR(MergeToMutableDenseSourceOnlySparse(
-              *this_collection.mutable_dense_source, other_sparse_sources,
-              options, attr_name));
-          continue;
-        }
-        DCHECK_EQ(other_dense_sources.size(), 1);
-        RETURN_IF_ERROR(MergeToMutableDenseSource(
-            *this_collection.mutable_dense_source, alloc,
-            *other_dense_sources.front(), other_sparse_sources, options,
-            attr_name));
-        continue;
-      }
-
-      if (!other_dense_sources.empty()) {
-        // This sparse, other dense
-        SourceCollection other_source_collection_copy = other_source_collection;
-        if (other_source_collection_copy.mutable_dense_source != nullptr) {
-          other_source_collection_copy.const_dense_source =
-              std::move(other_source_collection_copy.mutable_dense_source);
-          other_source_collection_copy.mutable_dense_source = nullptr;
-        }
-        RETURN_IF_ERROR(other_db->CreateMutableDenseSource(
-            other_source_collection_copy, alloc, attr_name,
-            // QType is not needed if dense source is present
-            nullptr, other_dense_sources.front()->size()));
-        RETURN_IF_ERROR(MergeToMutableDenseSourceOnlySparse(
-            *other_source_collection_copy.mutable_dense_source,
-            this_sparse_sources, ReverseMergeOptions(options), attr_name));
-        this_collection = other_source_collection_copy;
-        continue;
-      }
-
-      // Both this and other sparse
-      DCHECK(this_collection.mutable_dense_source == nullptr);
-      DCHECK(this_collection.const_dense_source == nullptr);
-      DCHECK(other_dense_sources.empty());
-
-      if (this_collection.mutable_sparse_source == nullptr) {
-        this_collection.mutable_sparse_source =
-            MergeToMutableSparseSource(this_sparse_sources);
-      } else if (this_collection.lookup_parent) {
-        MergeToMutableSparseSource(*this_collection.mutable_sparse_source,
-                                   this_sparse_sources);
-      }
-      this_collection.lookup_parent = false;
-      RETURN_IF_ERROR(MergeToMutableSparseSourceOnlySparse(
-          *this_collection.mutable_sparse_source, other_sparse_sources, options,
-          attr_name));
+      RETURN_IF_ERROR(callback(BigAllocNewData{
+          .other_db = *other_db,
+          .alloc = alloc,
+          .attr_name = attr_name,
+          .other_source_collection = other_source_collection,
+          .this_dense_sources = std::move(this_dense_sources),
+          .this_sparse_sources = std::move(this_sparse_sources),
+          .other_dense_sources = std::move(other_dense_sources),
+          .other_sparse_sources = std::move(other_sparse_sources),
+      }));
     }
   }
   return absl::OkStatus();
 }
 
+absl::Status DataBagImpl::MergeBigAllocCollection(
+    const DataBagImpl& other, const BigAllocNewData& data,
+    const MergeOptions& options, SourceCollection& this_collection) const {
+  if (data.this_dense_sources.empty() && data.this_sparse_sources.empty()) {
+    this_collection.lookup_parent = false;
+    if (!data.other_dense_sources.empty()) {
+      DCHECK_EQ(data.other_dense_sources.size(), 1);
+      SourceCollection other_source_collection_copy =
+          data.other_source_collection;
+      if (other_source_collection_copy.mutable_dense_source != nullptr) {
+        other_source_collection_copy.const_dense_source =
+            std::move(other_source_collection_copy.mutable_dense_source);
+        other_source_collection_copy.mutable_dense_source = nullptr;
+      }
+      DCHECK(other_source_collection_copy.const_dense_source != nullptr);
+      // Merge sparse and dense sources into single mutable dense source.
+      // We want to avoid references into data from a different DataBag.
+      // In case single dense source is immutable, it is fine to share it
+      // across DataBags.
+      if (!data.other_sparse_sources.empty() ||
+          (other_source_collection_copy.const_dense_source->IsMutable() &&
+           !other.IsFrozen())) {
+        RETURN_IF_ERROR(data.other_db.CreateMutableDenseSource(
+            other_source_collection_copy, data.alloc, data.attr_name,
+            // QType is not needed if dense source is present
+            nullptr, data.alloc.Capacity()));
+      }
+      this_collection = std::move(other_source_collection_copy);
+      return absl::OkStatus();
+    }
+    this_collection.mutable_sparse_source =
+        MergeToMutableSparseSource(data.other_sparse_sources);
+    DCHECK(!this_collection.lookup_parent);
+    return absl::OkStatus();
+  }
+
+  if (!data.this_dense_sources.empty()) {
+    if (this_collection.mutable_dense_source == nullptr) {
+      RETURN_IF_ERROR(CreateMutableDenseSource(
+          this_collection, data.alloc, data.attr_name,
+          // QType is not needed if dense source is present
+          nullptr, data.this_dense_sources.front()->size()));
+    }
+    DCHECK(this_collection.mutable_dense_source != nullptr);
+    DCHECK(this_collection.mutable_sparse_source == nullptr);
+    DCHECK(!this_collection.lookup_parent);
+    if (data.other_dense_sources.empty()) {
+      return MergeToMutableDenseSourceOnlySparse(
+          *this_collection.mutable_dense_source, data.other_sparse_sources,
+          options, data.attr_name);
+    }
+    DCHECK_EQ(data.other_dense_sources.size(), 1);
+    return MergeToMutableDenseSource(
+        *this_collection.mutable_dense_source, data.alloc,
+        *data.other_dense_sources.front(), data.other_sparse_sources, options,
+        data.attr_name);
+  }
+
+  if (!data.other_dense_sources.empty()) {
+    // This sparse, other dense
+    SourceCollection other_source_collection_copy =
+        data.other_source_collection;
+    if (other_source_collection_copy.mutable_dense_source != nullptr) {
+      other_source_collection_copy.const_dense_source =
+          std::move(other_source_collection_copy.mutable_dense_source);
+      other_source_collection_copy.mutable_dense_source = nullptr;
+    }
+    RETURN_IF_ERROR(data.other_db.CreateMutableDenseSource(
+        other_source_collection_copy, data.alloc, data.attr_name,
+        // QType is not needed if dense source is present
+        nullptr, data.other_dense_sources.front()->size()));
+    DCHECK(other_source_collection_copy.mutable_dense_source != nullptr);
+    RETURN_IF_ERROR(MergeToMutableDenseSourceOnlySparse(
+        *other_source_collection_copy.mutable_dense_source,
+        data.this_sparse_sources, ReverseMergeOptions(options),
+        data.attr_name));
+    this_collection = std::move(other_source_collection_copy);
+    return absl::OkStatus();
+  }
+
+  // Both this and other sparse
+  DCHECK(this_collection.mutable_dense_source == nullptr);
+  DCHECK(this_collection.const_dense_source == nullptr);
+  DCHECK(data.other_dense_sources.empty());
+
+  if (this_collection.mutable_sparse_source == nullptr) {
+    this_collection.mutable_sparse_source =
+        MergeToMutableSparseSource(data.this_sparse_sources);
+  } else if (this_collection.lookup_parent) {
+    MergeToMutableSparseSource(*this_collection.mutable_sparse_source,
+                               data.this_sparse_sources);
+  }
+  this_collection.lookup_parent = false;
+  return MergeToMutableSparseSourceOnlySparse(
+      *this_collection.mutable_sparse_source, data.other_sparse_sources,
+      options, data.attr_name);
+}
+
 absl::Status DataBagImpl::MergeBigAllocInplace(const DataBagImpl& other,
                                                MergeOptions options) {
-  return MergeBigAllocImpl(
-      other, options,
-      [this](AllocationId alloc,
-             absl::string_view attr_name) -> SourceCollection& {
-        return GetOrCreateSourceCollection(alloc, attr_name);
+  return IterateOverBigAllocsWithNewData(
+      other, [&](BigAllocNewData data) -> absl::Status {
+        SourceCollection& this_collection =
+            GetOrCreateSourceCollection(data.alloc, data.attr_name);
+        return MergeBigAllocCollection(other, data, options, this_collection);
       });
 }
 
@@ -3841,25 +3854,37 @@ absl::Status DataBagImpl::AddBigAllocOverwritingUpdate(
       .schema_conflict_policy = MergeOptions::kOverwrite};
   // TODO: Consider having an option to use sparse source if if most
   // of the values are equal and the diff between this and other is small.
-  return MergeBigAllocImpl(
-      other, options,
-      [&update](AllocationId alloc,
-                absl::string_view attr_name) -> SourceCollection& {
-        SourceCollection& this_collection =
-            update.sources_[SourceKeyView{alloc, attr_name}];
-        // this_collection is used both for looking up  data in `this` and to
+  return IterateOverBigAllocsWithNewData(
+      other, [&](BigAllocNewData data) -> absl::Status {
+        if (data.this_dense_sources == data.other_dense_sources) {
+          StripIfFirstArrayIsSuffix(data.this_sparse_sources,
+                                    data.other_sparse_sources);
+          if (data.this_sparse_sources.empty()) {
+            DCHECK(!data.other_sparse_sources.empty());
+            SourceCollection& new_collection =
+                update.sources_[SourceKeyView{data.alloc, data.attr_name}];
+            new_collection.lookup_parent = false;
+            new_collection.mutable_sparse_source =
+                MergeToMutableSparseSource(data.other_sparse_sources);
+            return absl::OkStatus();
+          }
+        }
+        SourceCollection& new_collection =
+            update.sources_[SourceKeyView{data.alloc, data.attr_name}];
+        // new_collection is used both for looking up data in `this` and to
         // output the data into update.
         // We set lookup_parent to true to indicate that the data should be
         // looked up in parent of `this` DataBag.
         // Note that `this` DataBag is `pristine`.
-        this_collection = SourceCollection{.lookup_parent = true};
-        return this_collection;
+        new_collection = SourceCollection{.lookup_parent = true};
+        return MergeBigAllocCollection(other, data, options, new_collection);
       });
 }
 
 absl::Status DataBagImpl::IterateOverListsWithNewData(
     const DataBagImpl& other,
-    absl::FunctionRef<absl::Status(AllocationId, const DataListVector&)>
+    absl::FunctionRef<absl::Status(AllocationId, const DataListVector*,
+                                   const DataListVector&)>
         callback) const {
   absl::flat_hash_set<AllocationId> used_keys;
   const DataBagImpl* this_non_pristine = GetNonPristineBag();
@@ -3875,7 +3900,10 @@ absl::Status DataBagImpl::IterateOverListsWithNewData(
           const_this_lists->get() == other_lists.get()) {
         continue;
       }
-      RETURN_IF_ERROR(callback(alloc_id, *other_lists));
+      RETURN_IF_ERROR(callback(
+          alloc_id,
+          const_this_lists == nullptr ? nullptr : const_this_lists->get(),
+          *other_lists));
     }
   }
   return absl::OkStatus();
@@ -3886,6 +3914,7 @@ absl::Status DataBagImpl::MergeListsInplace(const DataBagImpl& other,
   return IterateOverListsWithNewData(
       other,
       [this, options](AllocationId alloc_id,
+                      const DataListVector* /*const_this_lists*/,
                       const DataListVector& other_lists) -> absl::Status {
         auto& this_lists = GetOrCreateMutableLists(alloc_id, /*update_size=*/1);
         return other_lists.ForEachList([&](size_t i, const DataList& other_list)
@@ -3927,16 +3956,31 @@ absl::Status DataBagImpl::AddListsOverwritingUpdate(const DataBagImpl& other,
   DCHECK(IsPristine());
   return IterateOverListsWithNewData(
       other,
-      [&update](AllocationId alloc_id,
+      [&update](AllocationId alloc_id, const DataListVector* const_this_lists,
                 const DataListVector& other_lists) -> absl::Status {
-        auto& this_lists = update.lists_[alloc_id];
-        this_lists = std::make_shared<DataListVector>(other_lists.size(),
-                                                      other_lists.size());
-        return other_lists.ForEachList(
+        std::shared_ptr<DataListVector> new_lists;
+        RETURN_IF_ERROR(other_lists.ForEachList(
             [&](size_t i, const DataList& other_list) -> absl::Status {
-              this_lists->GetMutable(i) = other_list;
+              if (const_this_lists != nullptr &&
+                  const_this_lists->Get(i) == &other_list) {
+                return absl::OkStatus();
+              }
+              if (new_lists == nullptr) {
+                size_t update_size =
+                    (const_this_lists == nullptr && !other_lists.IsSparse())
+                        ? other_lists.size()
+                        : 1;
+                new_lists = std::make_shared<DataListVector>(other_lists.size(),
+                                                             update_size);
+              }
+              new_lists->GetMutable(i) = other_list;
               return absl::OkStatus();
-            });
+            },
+            /*stop_at_parent=*/const_this_lists));
+        if (new_lists != nullptr) {
+          update.lists_.emplace(alloc_id, std::move(new_lists));
+        }
+        return absl::OkStatus();
       });
 }
 
@@ -4023,10 +4067,8 @@ absl::Status DataBagImpl::AddDictsOverwritingUpdate(const DataBagImpl& other,
       other,
       [&update](AllocationId alloc_id, const DictVector* const_this_dicts,
                 const DictVector& other_dicts) -> absl::Status {
-        std::shared_ptr<DictVector>& this_dicts = update.dicts_[alloc_id];
-        this_dicts = std::make_shared<DictVector>(other_dicts.size(),
-                                                  other_dicts.size());
-        return other_dicts.ForEachDict(
+        std::shared_ptr<DictVector> new_dicts;
+        RETURN_IF_ERROR(other_dicts.ForEachDict(
             [&](size_t i, const Dict& other_dict) -> absl::Status {
               auto* original_this_dict = const_this_dicts == nullptr
                                              ? nullptr
@@ -4036,12 +4078,25 @@ absl::Status DataBagImpl::AddDictsOverwritingUpdate(const DataBagImpl& other,
               if (modified_keys.empty()) {
                 return absl::OkStatus();
               }
-              auto& this_dict = this_dicts->GetMutable(i);
+              if (new_dicts == nullptr) {
+                size_t update_size =
+                    (const_this_dicts == nullptr && !other_dicts.IsSparse())
+                        ? other_dicts.size()
+                        : 1;
+                new_dicts = std::make_shared<DictVector>(other_dicts.size(),
+                                                         update_size);
+              }
+              auto& new_dict = new_dicts->GetMutable(i);
               for (const DataItem& key : modified_keys) {
-                this_dict.Set(key, *other_dict.Get(key));
+                new_dict.Set(key, *other_dict.Get(key));
               }
               return absl::OkStatus();
-            });
+            },
+            /*stop_at_parent=*/const_this_dicts));
+        if (new_dicts != nullptr) {
+          update.dicts_.emplace(alloc_id, std::move(new_dicts));
+        }
+        return absl::OkStatus();
       });
 }
 
