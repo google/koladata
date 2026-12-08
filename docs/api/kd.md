@@ -1286,6 +1286,10 @@ Alias for [kd.slices.reverse](kd/slices.md#kd.slices.reverse)
 
 Alias for [kd.slices.inverse_select](kd/slices.md#kd.slices.inverse_select)
 
+### `kd.safer_loads(x: bytes) -> Any` {#kd.safer_loads}
+
+Alias for [kd.s11n.safer_loads](kd/s11n.md#kd.s11n.safer_loads)
+
 ### `kd.sample(x, ratio, seed, key=unspecified)` {#kd.sample}
 
 Alias for [kd.random.sample](kd/random.md#kd.random.sample)

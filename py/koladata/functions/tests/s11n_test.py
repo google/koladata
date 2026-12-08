@@ -179,17 +179,17 @@ class DumpsLoadsTest(parameterized.TestCase):
     testing.assert_equal(ext_x.y, loaded_x.y)
 
 
-class ExperimentalSaferLoadsTest(parameterized.TestCase):
+class SaferLoadsTest(parameterized.TestCase):
 
   @parameterized.parameters(*DS_DATA)
   def test_dumps_loads(self, input_slice):
     dumped_bytes = s11n.dumps(input_slice)
-    loaded_slice = s11n.experimental_safer_loads(dumped_bytes)
+    loaded_slice = s11n.safer_loads(dumped_bytes)
     testing.assert_equal(loaded_slice, input_slice)
 
   def test_dumps_load_bag_fails_on_random_bytes(self):
     with self.assertRaises(ValueError):
-      s11n.experimental_safer_loads(b'foo')
+      s11n.safer_loads(b'foo')
 
   def test_loads_fails(self):
     with self.subTest('expr'):
@@ -201,7 +201,7 @@ class ExperimentalSaferLoadsTest(parameterized.TestCase):
               ' derived from DataSlice, got 1 expression(s)'
           ),
       ):
-        s11n.experimental_safer_loads(dumped_bytes)
+        s11n.safer_loads(dumped_bytes)
     with self.subTest('multiple_values'):
       dumped_bytes = arolla.s11n.riegeli_dumps_many(
           values=[kd.item(1), kd.item(2)], exprs=[]
@@ -213,7 +213,7 @@ class ExperimentalSaferLoadsTest(parameterized.TestCase):
               ' derived from DataSlice, got 2 value(s)'
           ),
       ):
-        s11n.experimental_safer_loads(dumped_bytes)
+        s11n.safer_loads(dumped_bytes)
     with self.subTest('mixed_values_and_exprs'):
       dumped_bytes = arolla.s11n.riegeli_dumps_many(
           values=[kd.item(1)], exprs=[L.x]
@@ -225,13 +225,13 @@ class ExperimentalSaferLoadsTest(parameterized.TestCase):
               ' derived from DataSlice, got 1 value(s) and 1 expression(s)'
           ),
       ):
-        s11n.experimental_safer_loads(dumped_bytes)
+        s11n.safer_loads(dumped_bytes)
 
   @parameterized.parameters(*DS_DATA)
   def test_dumps_loads_bag(self, input_slice):
     input_slice_with_bag = input_slice.with_bag(db())
     dumped_bytes = s11n.dumps(input_slice_with_bag.get_bag())
-    loaded_bag = s11n.experimental_safer_loads(dumped_bytes)
+    loaded_bag = s11n.safer_loads(dumped_bytes)
     testing.assert_equal(loaded_bag, input_slice_with_bag.get_bag())
 
   def test_dumps_loads_named_schema(self):
@@ -239,13 +239,13 @@ class ExperimentalSaferLoadsTest(parameterized.TestCase):
     schemas = ds(
         [bag.named_schema('A', a=kd.INT64), bag.named_schema('B', b=kd.INT64)]
     )
-    loaded = s11n.experimental_safer_loads(s11n.dumps(schemas))
+    loaded = s11n.safer_loads(s11n.dumps(schemas))
     testing.assert_equal(loaded.get_bag(), schemas.get_bag())
 
   def test_dumps_loads_objects(self):
     bag = db()
     objs = bag.obj(a=ds([1, 2, 3] * 10))
-    loaded = s11n.experimental_safer_loads(s11n.dumps(objs))
+    loaded = s11n.safer_loads(s11n.dumps(objs))
     testing.assert_equal(loaded.get_bag(), objs.get_bag())
     self.assertTrue(loaded.is_mutable())
 
@@ -254,13 +254,13 @@ class ExperimentalSaferLoadsTest(parameterized.TestCase):
         arolla.types.DenseArrayEdge.from_sizes([2]),
     )
     dumped_bytes = s11n.dumps(shape)  # pyrefly: ignore[bad-argument-type]
-    loaded_shape = s11n.experimental_safer_loads(dumped_bytes)
+    loaded_shape = s11n.safer_loads(dumped_bytes)
     testing.assert_equal(loaded_shape, shape)
 
   def test_dumps_loads_extension_type(self):
     ext_x = MyExtensionType(1, 2)
     dumped_bytes = s11n.dumps(ext_x)  # pyrefly: ignore[bad-argument-type]
-    loaded_x = s11n.experimental_safer_loads(dumped_bytes)
+    loaded_x = s11n.safer_loads(dumped_bytes)
     testing.assert_equal(ext_x.qtype, loaded_x.qtype)  # pyrefly: ignore[missing-attribute]
     testing.assert_equal(ext_x.x, loaded_x.x)
     testing.assert_equal(ext_x.y, loaded_x.y)
@@ -275,7 +275,12 @@ class ExperimentalSaferLoadsTest(parameterized.TestCase):
             " 'arolla.python.PyObjectV1Proto.extension' is not allowed"
         ),
     ):
-      s11n.experimental_safer_loads(data)
+      s11n.safer_loads(data)
+
+  def test_experimental_safer_loads_alias(self):
+    input_slice = ds([1, 2, 3])
+    loaded_slice = s11n.experimental_safer_loads(s11n.dumps(input_slice))
+    testing.assert_equal(loaded_slice, input_slice)
 
 
 class DumpLoadTest(absltest.TestCase):

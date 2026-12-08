@@ -95,7 +95,7 @@ def loads(x: bytes) -> arolla.AnyQValue:
   return result
 
 
-_EXPERIMENTAL_SAFER_CODECS = frozenset({
+_SAFER_CODECS = frozenset({
     # go/keep-sorted start
     'arolla.serialization_codecs.DecisionForestV1Proto.extension',
     'arolla.serialization_codecs.DenseArrayV1Proto.extension',
@@ -113,12 +113,15 @@ _EXPERIMENTAL_SAFER_CODECS = frozenset({
 })
 
 
-def experimental_safer_loads(x: bytes) -> arolla.AnyQValue:
-  """(experimental) Deserializes a DataSlice or a DataBag.
+def safer_loads(x: bytes) -> arolla.AnyQValue:
+  """Deserializes a DataSlice or a DataBag using a fixed set of safer codecs.
 
-  IMPORTANT: This experimental function restricts the allowed codecs to exclude
-  PICKLE_PY_OBJECT_CODEC and similar unsafe codecs. However, this restriction
-  alone does NOT make it safe for use with untrusted data.
+  Unlike `loads`, refuses data that needs codecs other than the Koda and core
+  Arolla ones. In particular, it refuses PICKLE_PY_OBJECT_CODEC and similar
+  codecs that can run arbitrary Python code during deserialization.
+
+  IMPORTANT: Restricting the codecs alone does NOT make deserialization of
+  untrusted data safe.
 
   Args:
     x: Serialized data.
@@ -127,7 +130,7 @@ def experimental_safer_loads(x: bytes) -> arolla.AnyQValue:
     Deserialized data.
   """
   values, exprs = arolla.s11n.experimental_riegeli_loads_many(
-      x, allowed_decoders=_EXPERIMENTAL_SAFER_CODECS
+      x, allowed_decoders=_SAFER_CODECS
   )
   if len(values) != 1 or exprs:
     suffix = []
@@ -140,6 +143,11 @@ def experimental_safer_loads(x: bytes) -> arolla.AnyQValue:
   if not _isinstance_of_supported_type(result):
     raise ValueError(_LOADS_ERROR_PREFIX + f', got {type(result)}')
   return result
+
+
+def experimental_safer_loads(x: bytes) -> arolla.AnyQValue:
+  """Deprecated alias for `safer_loads`."""
+  return safer_loads(x)
 
 
 def dump(

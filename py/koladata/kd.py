@@ -172,6 +172,7 @@ mutable_bag = _eager_only(_object_factories.mutable_bag)
 py_fn = _same_when_tracing(_functor_factories.py_fn)
 py_reference = _eager_only(_py_conversions.py_reference)
 register_py_fn = _eager_only(_functor_factories.register_py_fn)
+safer_loads = _eager_only(_s11n.safer_loads)
 schema_from_proto = _eager_only(_proto_conversions.schema_from_proto)
 schema_from_py = _eager_only(_schema.schema_from_py)
 schema_to_py = _eager_only(_schema.schema_to_py)
@@ -213,6 +214,7 @@ s11n = _eager_only(
         load=_s11n.load,
         dumps=_s11n.dumps,
         loads=_s11n.loads,
+        safer_loads=_s11n.safer_loads,
         experimental_safer_loads=_s11n.experimental_safer_loads,
     )
 )

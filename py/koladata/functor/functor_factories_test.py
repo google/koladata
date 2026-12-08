@@ -1441,8 +1441,8 @@ class FunctorFactoriesTest(parameterized.TestCase):
       loaded_fn = s11n.loads(s11n.dumps(fn))
       testing.assert_equal(kd.call(loaded_fn, 1, z=4), ds(7))
 
-    with self.subTest('experimental_safer_loads'):
-      loaded_fn = s11n.experimental_safer_loads(s11n.dumps(fn))
+    with self.subTest('safer_loads'):
+      loaded_fn = s11n.safer_loads(s11n.dumps(fn))
       testing.assert_equal(kd.call(loaded_fn, 1, z=4), ds(7))
 
     with self.subTest('registered'):
