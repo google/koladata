@@ -16,9 +16,10 @@
 
 from __future__ import annotations  # this is needed for the purpose
 # of this test.
+import collections
 import dataclasses
 import types as _py_types
-from typing import Optional
+from typing import Any, Optional, TypeVar
 from absl.testing import absltest
 from koladata.functions import functions as fns
 from koladata.functions import object_factories
@@ -49,6 +50,27 @@ class RecursiveObj:
 @dataclasses.dataclass
 class Recursive:
   itself: Recursive | None = None
+
+
+@dataclasses.dataclass
+class NodeWithTuple:
+  children: tuple[NodeWithTuple, ...] = ()
+
+
+@dataclasses.dataclass
+class NodeWithOrderedDict:
+  d: collections.OrderedDict[str, NodeWithOrderedDict] = dataclasses.field(
+      default_factory=collections.OrderedDict
+  )
+
+
+@dataclasses.dataclass
+class RecursiveWithCustomNew:
+  itself: RecursiveWithCustomNew | None = None
+
+  def __new__(cls, *args, **kwargs):
+    del args, kwargs
+    return super().__new__(cls)
 
 
 class ToPyWithAnnotationsTest(absltest.TestCase):
@@ -177,6 +199,109 @@ class ToPyWithAnnotationsTest(absltest.TestCase):
         ' dataclass or SimpleNamespace.',
     ):
       _ = py_conversions.to_py(x, max_depth=-1, output_class=Recursive)
+
+    obj = fns.new(a=123, c=fns.list(), d=fns.dict()).fork_bag()
+    obj.b = obj
+    obj.c.append(obj)
+    obj.d['a'] = obj
+
+    with self.assertRaisesRegex(
+        ValueError,
+        'object depth exceeds the output_class depth, which is recursive'
+        ' dataclass or SimpleNamespace.',
+    ):
+      _ = py_conversions.to_py(obj, max_depth=-1, output_class=RecursiveObj)
+
+  def test_output_class_with_recursive_tuple(self):
+    node = fns.new(children=fns.list()).fork_bag()
+    node.children.append(node)
+    with self.assertRaisesRegex(
+        ValueError,
+        'object depth exceeds the output_class depth, which is recursive'
+        ' dataclass or SimpleNamespace.',
+    ):
+      _ = py_conversions.to_py(node, output_class=NodeWithTuple)
+
+  def test_output_class_tuple_referenced_from_its_item_fails(self):
+    children = fns.list().fork_bag()
+    children.append(fns.new(children=children))
+    root = fns.new(children=children)
+    with self.assertRaisesRegex(
+        ValueError,
+        'object depth exceeds the output_class depth, which is recursive'
+        ' dataclass or SimpleNamespace.',
+    ):
+      _ = py_conversions.to_py(root, output_class=NodeWithTuple)
+
+  def test_output_class_with_custom_new_referencing_itself_fails(self):
+    x = fns.new().fork_bag()
+    x.itself = x
+    with self.assertRaisesRegex(
+        ValueError,
+        'object depth exceeds the output_class depth, which is recursive'
+        ' dataclass or SimpleNamespace.',
+    ):
+      _ = py_conversions.to_py(x, output_class=RecursiveWithCustomNew)
+    # Without a cycle, the class is supported.
+    res = py_conversions.to_py(
+        fns.new(itself=fns.new()), output_class=RecursiveWithCustomNew
+    )
+    self.assertEqual(
+        res, RecursiveWithCustomNew(itself=RecursiveWithCustomNew())
+    )
+
+  def test_output_class_with_recursive_dict_subclass(self):
+    node = fns.new(d=fns.dict()).fork_bag()
+    node.d['node'] = node
+    with self.assertRaisesRegex(
+        ValueError,
+        'object depth exceeds the output_class depth, which is recursive'
+        ' dataclass or SimpleNamespace.',
+    ):
+      _ = py_conversions.to_py(node, output_class=NodeWithOrderedDict)
+
+  def test_output_class_entity_to_dict_subclass(self):
+    init_args = []
+    k_t = TypeVar('k_t')
+    v_t = TypeVar('v_t')
+
+    class RecordingDict(dict[k_t, v_t]):
+
+      def __init__(self, *args, **kwargs):
+        init_args.append((args, kwargs))
+        super().__init__(*args, **kwargs)
+
+    x = fns.new(a=1, b='x')
+    res = py_conversions.to_py(x, output_class=RecordingDict[str, Any])
+    self.assertIs(type(res), RecordingDict)
+    self.assertEqual(res, {'a': 1, 'b': 'x'})
+    self.assertEqual(init_args, [((), {'a': 1, 'b': 'x'})])
+
+  def test_output_class_mixed_list_and_non_list(self):
+    @dataclasses.dataclass
+    class TwoLists:
+      a: list[int]
+      b: list[int]
+
+    # Non-list before list sharing the same `list[int]` target class.
+    with self.assertRaisesRegex(
+        ValueError,
+        r'value is a dict, but requested output class is list\[int\]',
+    ):
+      _ = py_conversions.to_py(
+          fns.new(a=fns.dict({'k': 1}), b=fns.list([1])),
+          output_class=TwoLists,
+      )
+
+    # List before non-list sharing the same `list[int]` target class.
+    with self.assertRaisesRegex(
+        ValueError,
+        r'value is a dict, but requested output class is list\[int\]',
+    ):
+      _ = py_conversions.to_py(
+          fns.new(a=fns.list([1]), b=fns.dict({'k': 1})),
+          output_class=TwoLists,
+      )
 
   def test_max_depth_ignored_with_output_class(self):
     x = fns.new(a=fns.new(b=fns.new(c=1)))
