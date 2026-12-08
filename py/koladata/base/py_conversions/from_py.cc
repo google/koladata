@@ -395,8 +395,9 @@ class FromPyConverter {
   }
 
   // Returns true if the given Python objects should be treated as a primitive
-  // or a QValue, either because of the schema or because of the type of the
-  // first object.
+  // or a QValue, either because of the schema, because of the type of the
+  // first non-None object, or because all values are None with a non-struct
+  // schema.
   bool IsPrimitiveOrQValue(const std::vector<PyObject*>& py_objects,
                            const std::optional<DataSlice>& schema) {
     if (schema && schema->IsPrimitiveSchema()) {
@@ -409,13 +410,11 @@ class FromPyConverter {
       if (!Py_IsNone(py_obj)) {
         return false;
       }
-      // If the schema is a struct schema, non-nones are not primitives.
-      if (IsNonObjectSchema(schema)) {
-        return false;
-      }
     }
-    // This happens when all values are None and there is no schema.
-    return true;
+    // All values are None: struct schemas use their struct conversion paths,
+    // while non-struct schemas (ITEMID, SCHEMA, NONE, OBJECT, or unset) are
+    // handled as flat empty slices.
+    return !(schema && schema->IsStructSchema());
   }
 
   absl::StatusOr<DataSlice> CreateMaskSlice(

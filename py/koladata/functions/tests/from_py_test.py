@@ -896,12 +896,46 @@ assigned schema: INT32"""),
     item = from_py(None, schema=schema_constants.FLOAT32)
     testing.assert_equal(item, ds(None, schema_constants.FLOAT32))
 
+    for non_struct_schema in (
+        schema_constants.ITEMID,
+        schema_constants.SCHEMA,
+        schema_constants.NONE,
+    ):
+      with self.subTest(schema=non_struct_schema):
+        testing.assert_equal(
+            from_py(None, schema=non_struct_schema),
+            ds(None, non_struct_schema),
+        )
+        testing.assert_equal(
+            from_py([None, None], from_dim=1, schema=non_struct_schema),
+            ds([None, None], non_struct_schema),
+        )
+
     schema = kde.schema.new_schema(
-        a=schema_constants.STRING, b=kde.list_schema(schema_constants.INT32)
+        a=schema_constants.STRING,
+        b=kde.list_schema(schema_constants.INT32),
+        c=schema_constants.ITEMID,
     ).eval()
     item = from_py(None, schema=schema)
     testing.assert_equivalent(item.get_schema(), schema)
     testing.assert_equal(item.no_bag(), ds(None, schema.no_bag()))
+
+    # Leading None before a DataItem preserves the DataItem under struct and
+    # ITEMID schemas.
+    entity = fns.new(a='x', b=[1], c=fns.new().get_itemid(), schema=schema)
+    testing.assert_equivalent(
+        from_py([None, entity], from_dim=1, schema=schema),
+        ds([None, entity]),
+        ids_equality=True,
+    )
+    testing.assert_equal(
+        from_py(
+            [None, entity.get_itemid()],
+            from_dim=1,
+            schema=schema_constants.ITEMID,
+        ),
+        ds([None, entity.get_itemid()], schema_constants.ITEMID),
+    )
 
   def test_empty_slice(self):
     res = from_py([], from_dim=1, schema=schema_constants.FLOAT32)
