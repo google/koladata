@@ -1823,6 +1823,71 @@ TEST(DataBagTest, MergeSparseBigAllocIntoUnmodifiedForkAndOverwritingUpdate) {
   EXPECT_THAT(parent->GetAttr(obj(4), "a"), IsOkAndHolds(DataItem()));
 }
 
+TEST(DataBagTest, MergeDenseParentWithSparseForkIntoEmptyBag) {
+  constexpr int64_t kSize = 179;
+  DataSliceImpl objs = DataSliceImpl::AllocateEmptyObjects(kSize);
+  DataSliceImpl base_vals = DataSliceImpl::AllocateEmptyObjects(kSize);
+
+  {
+    SCOPED_TRACE("mutable dense parent with sparse fork");
+    DataBagImplPtr base = DataBagImpl::CreateEmptyDatabag();
+    ASSERT_OK(base->SetAttr(objs, "a", base_vals));
+
+    DataBagImplPtr fork = base->PartiallyPersistentFork();
+    ASSERT_OK(fork->SetAttr(objs[5], "a", DataItem(555)));
+    ASSERT_OK(fork->SetAttr(objs[7], "a", DataItem()));
+
+    std::vector<DataItem> expected(base_vals.begin(), base_vals.end());
+    expected[5] = DataItem(555);
+    expected[7] = DataItem();
+
+    DataBagImplPtr dst = DataBagImpl::CreateEmptyDatabag();
+    ASSERT_OK(dst->MergeInplace(*fork));
+    EXPECT_THAT(dst->GetAttr(objs, "a"),
+                IsOkAndHolds(ElementsAreArray(expected)));
+
+    DataBagImplPtr dst_for_update = DataBagImpl::CreateEmptyDatabag();
+    ASSERT_OK_AND_ASSIGN(DataBagImplPtr update,
+                         dst_for_update->CreateOverwritingMergeUpdate(*fork));
+    EXPECT_THAT(update->GetAttr(objs, "a"),
+                IsOkAndHolds(ElementsAreArray(expected)));
+
+    // Mutations on `dst` must not leak back into `fork` or `base`.
+    ASSERT_OK(dst->SetAttr(objs[0], "a", DataItem(999)));
+    EXPECT_THAT(fork->GetAttr(objs[0], "a"), IsOkAndHolds(base_vals[0]));
+    EXPECT_THAT(base->GetAttr(objs[0], "a"), IsOkAndHolds(base_vals[0]));
+  }
+
+  {
+    SCOPED_TRACE("immutable dense parent with multi-level sparse fork");
+    DataBagImplPtr base = DataBagImpl::CreateEmptyDatabag();
+    ASSERT_OK_AND_ASSIGN(
+        DataSliceImpl created_objs,
+        base->CreateObjectsFromFields({"a"}, {std::cref(base_vals)}));
+
+    DataBagImplPtr fork1 = base->PartiallyPersistentFork();
+    ASSERT_OK(fork1->SetAttr(created_objs[3], "a", DataItem(333)));
+    DataBagImplPtr fork2 = fork1->PartiallyPersistentFork();
+    ASSERT_OK(fork2->SetAttr(created_objs[4], "a", DataItem()));
+    fork2->Freeze();
+
+    std::vector<DataItem> expected(base_vals.begin(), base_vals.end());
+    expected[3] = DataItem(333);
+    expected[4] = DataItem();
+
+    DataBagImplPtr dst = DataBagImpl::CreateEmptyDatabag();
+    ASSERT_OK(dst->MergeInplace(*fork2));
+    EXPECT_THAT(dst->GetAttr(created_objs, "a"),
+                IsOkAndHolds(ElementsAreArray(expected)));
+
+    DataBagImplPtr dst_for_update = DataBagImpl::CreateEmptyDatabag();
+    ASSERT_OK_AND_ASSIGN(DataBagImplPtr update,
+                         dst_for_update->CreateOverwritingMergeUpdate(*fork2));
+    EXPECT_THAT(update->GetAttr(created_objs, "a"),
+                IsOkAndHolds(ElementsAreArray(expected)));
+  }
+}
+
 TEST(DataBagTest, OverwritingMergeUpdateOnlyOverwrittenLists) {
   constexpr int64_t kSize = 50;
   AllocationId alloc = AllocateLists(kSize);

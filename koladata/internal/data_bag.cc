@@ -3752,12 +3752,14 @@ absl::Status DataBagImpl::MergeBigAllocCollection(
             std::move(other_source_collection_copy.mutable_dense_source);
         other_source_collection_copy.mutable_dense_source = nullptr;
       }
-      DCHECK(other_source_collection_copy.const_dense_source != nullptr);
+      DCHECK(other_source_collection_copy.const_dense_source != nullptr ||
+             other_source_collection_copy.lookup_parent);
       // Merge sparse and dense sources into single mutable dense source.
       // We want to avoid references into data from a different DataBag.
       // In case single dense source is immutable, it is fine to share it
       // across DataBags.
-      if (!data.other_sparse_sources.empty() ||
+      if (other_source_collection_copy.const_dense_source == nullptr ||
+          !data.other_sparse_sources.empty() ||
           (other_source_collection_copy.const_dense_source->IsMutable() &&
            !other.IsFrozen())) {
         RETURN_IF_ERROR(data.other_db.CreateMutableDenseSource(
@@ -3765,6 +3767,9 @@ absl::Status DataBagImpl::MergeBigAllocCollection(
             // QType is not needed if dense source is present
             nullptr, data.alloc.Capacity()));
       }
+      DCHECK(!other_source_collection_copy.lookup_parent);
+      DCHECK(other_source_collection_copy.mutable_dense_source != nullptr ||
+             other_source_collection_copy.const_dense_source != nullptr);
       this_collection = std::move(other_source_collection_copy);
       return absl::OkStatus();
     }
