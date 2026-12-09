@@ -560,6 +560,26 @@ class ToPyTest(parameterized.TestCase):
 
     with self.assertRaisesRegex(
         ValueError,
+        'keys must be strings when converting dict to dataclass',
+    ):
+      _ = py_conversions.to_py(
+          ds([
+              fns.dict(
+                  {'a': 1},
+                  key_schema=schema_constants.OBJECT,
+                  value_schema=schema_constants.INT32,
+              ),
+              fns.dict(
+                  {1: 2},
+                  key_schema=schema_constants.OBJECT,
+                  value_schema=schema_constants.INT32,
+              ),
+          ]),
+          output_class=Obj1,
+      )
+
+    with self.assertRaisesRegex(
+        ValueError,
         'value is a dict, but requested output class is int',
     ):
       _ = py_conversions.to_py(root, output_class=int)

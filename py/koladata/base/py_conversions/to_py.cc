@@ -473,18 +473,25 @@ class ToPyVisitor : public internal::AbstractVisitor {
     }
     // The target is a dataclass or a SimpleNamespace, call VisitObjectImpl.
     DCHECK(output_class_descriptor_.has_value());
-    for (size_t i = 0; i < keys.size(); ++i) {
-      if (!keys[i].holds_value<arolla::Text>()) {
-        return absl::InvalidArgumentError(
-            "dict keys must be strings when converting dict to dataclass");
-      }
-    }
     std::vector<absl::string_view> attr_names(keys.size());
     std::vector<DataItem> attr_values(keys.size());
     if (keys.size() > 0) {
-      const auto& keys_text = keys.values<arolla::Text>();
+      // Locate the Text array via VisitValues instead of values<Text>(), since
+      // SubSlice can retain empty variant arrays from sibling dicts in the same
+      // batch.
+      const arolla::DenseArray<arolla::Text>* keys_text = nullptr;
+      keys.VisitValues([&](const auto& array) {
+        if constexpr (std::is_same_v<std::decay_t<decltype(array)>,
+                                     arolla::DenseArray<arolla::Text>>) {
+          keys_text = &array;
+        }
+      });
+      if (keys_text == nullptr || !keys_text->IsAllPresent()) {
+        return absl::InvalidArgumentError(
+            "dict keys must be strings when converting dict to dataclass");
+      }
       for (size_t i = 0; i < keys.size(); ++i) {
-        attr_names[i] = keys_text.values[i];
+        attr_names[i] = keys_text->values[i];
         attr_values[i] = values[i];
       }
     }
