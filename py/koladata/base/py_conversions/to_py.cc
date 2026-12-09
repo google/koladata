@@ -311,10 +311,6 @@ class ToPyVisitor : public internal::AbstractVisitor {
   absl::Status VisitList(const DataItem& list, const DataItem& schema,
                          bool is_object_schema,
                          const internal::DataSliceImpl& items) final {
-    if (ShouldNotBeConverted(list)) {
-      return absl::OkStatus();
-    }
-
     // We apply the following logic:
     // 1. If the list was already created, we only need to add items to it.
     // 2. Otherwise, we get the class of the list (which can only be `tuple`
@@ -331,11 +327,6 @@ class ToPyVisitor : public internal::AbstractVisitor {
     // they are created in Previsit.
     if (PyObject* py_list = LookupConvertedPyObject(list_id);
         py_list != nullptr) {
-      if (PyList_Size(py_list) != 0) {
-        // If the list was already populated, we don't need to do anything.
-        // This can happen if the list is reached both as Object and as Entity.
-        return absl::OkStatus();
-      }
       return AddItemsToPyList(list, py_list, items);
     }
 
@@ -408,9 +399,6 @@ class ToPyVisitor : public internal::AbstractVisitor {
   absl::Status VisitDict(const DataItem& dict, const DataItem& schema,
                          bool is_object_schema, const DataSliceImpl& keys,
                          const DataSliceImpl& values) final {
-    if (ShouldNotBeConverted(dict)) {
-      return absl::OkStatus();
-    }
     ObjectId dict_id = dict.value<ObjectId>();
     RETURN_IF_ERROR(CheckNotAsDataItemObject(dict));
 
@@ -576,9 +564,6 @@ class ToPyVisitor : public internal::AbstractVisitor {
                            bool is_object_schema,
                            absl::Span<const absl::string_view> attr_names,
                            absl::Span<const DataItem> attr_values) final {
-    if (ShouldNotBeConverted(object)) {
-      return absl::OkStatus();
-    }
     RETURN_IF_ERROR(CheckNotAsDataItemObject(object));
     if (!object.is_entity()) {
       absl::string_view item_kind = object.is_list()     ? "a list"
@@ -780,7 +765,9 @@ class ToPyVisitor : public internal::AbstractVisitor {
     }
 
     const ObjectId& object_id = item.value<ObjectId>();
-    const bool should_not_be_converted = ShouldNotBeConverted(item);
+    const bool should_not_be_converted =
+        !objects_not_to_convert_.empty() &&
+        objects_not_to_convert_.contains(object_id);
     const bool skip_class_tracking = should_not_be_converted || as_data_item ||
                                      IsAsDataItemObject(object_id);
     ASSIGN_OR_RETURN(auto result, FindAndStoreClass(from_item, transition_key,
@@ -961,11 +948,6 @@ class ToPyVisitor : public internal::AbstractVisitor {
       }
     }
     return absl::OkStatus();
-  }
-
-  bool ShouldNotBeConverted(const DataItem& item) {
-    return !objects_not_to_convert_.empty() && item.holds_value<ObjectId>() &&
-           objects_not_to_convert_.contains(item.value<ObjectId>());
   }
 
   static absl::Status MultipleSchemasError(const DataItem& item) {
