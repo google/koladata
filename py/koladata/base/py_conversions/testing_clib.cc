@@ -24,13 +24,50 @@
 #include "py/arolla/abc/pybind11_utils.h"
 #include "py/arolla/py_utils/py_utils.h"
 #include "py/koladata/base/py_conversions/dataclasses_util.h"
+#include "py/koladata/base/py_conversions/py_container_factory.h"
 #include "pybind11/pytypes.h"
 #include "pybind11/stl.h"
 #include "pybind11_abseil/absl_casters.h"
 namespace koladata::python {
 namespace {
 namespace py = pybind11;
+
+std::vector<arolla::python::PyObjectPtr> ToPyObjectPtrs(
+    absl::Span<const py::handle> handles) {
+  std::vector<arolla::python::PyObjectPtr> res;
+  res.reserve(handles.size());
+  for (const auto& h : handles) {
+    res.push_back(arolla::python::PyObjectPtr::NewRef(h.ptr()));
+  }
+  return res;
+}
+
 PYBIND11_MODULE(testing_clib, m) {
+  m.def(
+      "preallocate_py_sequence",
+      [](py::handle target_class) -> py::object {
+        arolla::python::PyObjectPtr res =
+            arolla::python::pybind11_unstatus_or(PreallocatePySequence(
+                target_class.is_none() ? nullptr : target_class.ptr()));
+        if (res == nullptr) {
+          return py::none();
+        }
+        return py::reinterpret_steal<py::object>(res.release());
+      },
+      py::arg("target_class") = py::none());
+  m.def("build_py_sequence",
+        [](py::handle slot, py::handle target_class,
+           absl::Span<const py::handle> items) -> py::object {
+          arolla::python::PyObjectPtr py_slot;
+          if (!slot.is_none()) {
+            py_slot = arolla::python::PyObjectPtr::NewRef(slot.ptr());
+          }
+          arolla::python::pybind11_throw_if_error(BuildPySequence(
+              py_slot, target_class.is_none() ? nullptr : target_class.ptr(),
+              ToPyObjectPtrs(items)));
+          return py::reinterpret_steal<py::object>(py_slot.release());
+        });
+
   py::class_<DataClassesUtil>(m, "DataClassesUtil")
       .def(py::init<>())
       .def("get_py_str",

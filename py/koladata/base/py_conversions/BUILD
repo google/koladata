@@ -142,6 +142,22 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "py_container_factory",
+    srcs = ["py_container_factory.cc"],
+    hdrs = ["py_container_factory.h"],
+    deps = [
+        "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@com_google_arolla//arolla/util:status_backport",
+        "@com_google_arolla//py/arolla/py_utils",
+        "@rules_python//python/cc:current_py_cc_headers",
+    ],
+)
+
 koladata_pybind_extension(
     name = "clib",
     srcs = ["clib.cc"],
@@ -162,6 +178,7 @@ koladata_pybind_extension(
     srcs = ["testing_clib.cc"],
     deps = [
         ":dataclasses_util",
+        ":py_container_factory",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
@@ -179,5 +196,17 @@ py_test(
         "//py:python_path",
         "//py/koladata/types:data_slice",
         "@com_google_absl_py//absl/testing:absltest",
+    ],
+)
+
+py_test(
+    name = "py_container_factory_test",
+    srcs = ["py_container_factory_test.py"],
+    deps = [
+        ":testing_clib",
+        "//py:python_path",
+        "//py/koladata/types:data_slice",
+        "@com_google_absl_py//absl/testing:absltest",
+        "@com_google_absl_py//absl/testing:parameterized",
     ],
 )
