@@ -110,8 +110,8 @@ static PyObject kSentinelVarKwargs;
 static PyObject kSentinelNonDeterministic;
 
 // Note: The order of keys in `PyVarKwargs` is defined by the memory
-// addresses of the stored values, which are of type `PyObject**`.
-using PyVarKwarg = absl::flat_hash_map<absl::string_view, PyObject**>;
+// addresses of the stored values, which are of type `PyObject* const*`.
+using PyVarKwarg = absl::flat_hash_map<absl::string_view, PyObject* const*>;
 
 void ReportMissingPositionalParameters(
     absl::Span<const absl::string_view> missing_positional_params);
@@ -140,10 +140,11 @@ void ReportUnprocessedKeywordArguments(const PyVarKwarg& py_var_kwargs);
 // If the function is successful, it returns `true`. Otherwise, it returns
 // `false` and sets the corresponding Python exception.
 bool UnifiedBindArguments(const ExprOperatorSignature& signature,
-                          absl::string_view binding_options, PyObject** py_args,
-                          size_t nargsf, PyObject* py_tuple_kwnames,
+                          absl::string_view binding_options,
+                          PyObject* const* py_args, size_t nargsf,
+                          PyObject* py_tuple_kwnames,
                           std::vector<PyObject*>& result_py_bound_args,
-                          absl::Span<PyObject*>& result_py_var_args,
+                          absl::Span<PyObject* const>& result_py_var_args,
                           PyVarKwarg& result_py_var_kwargs) {
   const auto& params = signature.parameters;
   const size_t py_args_size = PyVectorcall_NARGS(nargsf);
@@ -199,7 +200,8 @@ bool UnifiedBindArguments(const ExprOperatorSignature& signature,
   if (i < params.size() &&
       binding_options[i] == kUnifiedPolicyOptVarPositional) {
     result_py_bound_args.push_back(&kSentinelVarArgs);
-    result_py_var_args = absl::Span<PyObject*>(py_args + i, py_args_size - i);
+    result_py_var_args =
+        absl::Span<PyObject* const>(py_args + i, py_args_size - i);
     i += 1;
   } else {
     has_unprocessed_positional_arguments = (i < py_args_size);
@@ -470,8 +472,8 @@ std::optional<QValueOrExpr> AsQValueOrExprVarKwargs(
   if (n == 0) {  // Fast empty case.
     return MakeEmptyNamedTuple();
   }
-  std::vector<std::pair<absl::string_view, PyObject**>> ordered_py_var_kwargs(
-      py_var_kwargs.begin(), py_var_kwargs.end());
+  std::vector<std::pair<absl::string_view, PyObject* const*>>
+      ordered_py_var_kwargs(py_var_kwargs.begin(), py_var_kwargs.end());
   std::sort(
       ordered_py_var_kwargs.begin(), ordered_py_var_kwargs.end(),
       [](const auto& lhs, const auto& rhs) { return lhs.second < rhs.second; });
@@ -696,8 +698,8 @@ class UnifiedBindingPolicy : public AuxBindingPolicy {
 
   // (See the base class.)
   bool BindArguments(
-      const ExprOperatorSignature& signature, PyObject** py_args, size_t nargsf,
-      PyObject* py_tuple_kwnames,
+      const ExprOperatorSignature& signature, PyObject* const* py_args,
+      size_t nargsf, PyObject* py_tuple_kwnames,
       std::vector<QValueOrExpr>* absl_nonnull result) const final {
     DCheckPyGIL();
     absl::string_view binding_options;
@@ -706,7 +708,7 @@ class UnifiedBindingPolicy : public AuxBindingPolicy {
       return false;
     }
     std::vector<PyObject*> py_bound_args;
-    absl::Span<PyObject*> py_var_args;
+    absl::Span<PyObject* const> py_var_args;
     PyVarKwarg py_var_kwargs;
     if (!UnifiedBindArguments(signature, binding_options, py_args, nargsf,
                               py_tuple_kwnames, py_bound_args, py_var_args,
