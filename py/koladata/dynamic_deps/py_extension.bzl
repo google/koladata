@@ -2,7 +2,6 @@
 
 load("@pybind11_bazel//:build_defs.bzl", "pybind_extension")
 load("@rules_python//python:defs.bzl", "py_library")
-
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 
@@ -87,6 +86,7 @@ def koladata_py_extension(
     incorrectly if each Python extension statically links to a "private" copy
     of the library (even when the symbols are hidden).
     """
+
     _pytype_extension(
         name = name,
         srcs = srcs,
