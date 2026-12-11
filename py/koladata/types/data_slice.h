@@ -50,7 +50,7 @@ PyObject* absl_nullable PyDataSliceModule_register_reserved_class_method_name(
 // DataSlice implementation or specifically reserved using
 // register_reserved_class_method_name.
 PyObject* absl_nullable PyDataSliceModule_get_reserved_attrs(
-    PyObject* /*module*/);
+    PyObject* /*module*/, PyObject* /*py_args*/);
 
 // Advisory heuristic returning true if destroying `ds` is expected to be fast
 // and bounded enough to run without releasing the Python GIL.

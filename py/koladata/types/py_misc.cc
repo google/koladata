@@ -98,7 +98,7 @@ PyObject* absl_nullable PyFlattenPyList(PyObject* /*module*/,
   return PyTuple_Pack(2, py_list.get(), py_shape.get());
 }
 
-PyObject* PyModule_get_jagged_shape_qtype(PyObject* /*module*/) {
+PyObject* PyModule_get_jagged_shape_qtype(PyObject* /*module*/, PyObject*) {
   arolla::python::DCheckPyGIL();
   auto qtype = koladata::GetJaggedShapeQType();
   return arolla::python::WrapAsPyQValue(arolla::TypedValue::FromValue(qtype));
@@ -128,8 +128,7 @@ const PyMethodDef kDefPyFlattenPyList = {
     "shape."};
 
 const PyMethodDef kDefPyGetJaggedShapeQType = {
-    "get_jagged_shape_qtype", (PyCFunction)PyModule_get_jagged_shape_qtype,
-    METH_NOARGS,
+    "get_jagged_shape_qtype", PyModule_get_jagged_shape_qtype, METH_NOARGS,
     "get_jagged_shape_qtype()\n"
     "--\n\n"
     "Returns the JaggedShape QType as a python QValue."};

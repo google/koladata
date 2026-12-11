@@ -86,7 +86,8 @@ PyObject* absl_nullable PyNoDefaultValueMarker(PyObject* /*self*/,
   return WrapPyDataSlice(std::move(result));
 }
 
-PyObject* absl_nullable PyCreateFunctor(PyObject* /*self*/, PyObject** py_args,
+PyObject* absl_nullable PyCreateFunctor(PyObject* /*self*/,
+                                        PyObject* const* py_args,
                                         Py_ssize_t nargs,
                                         PyObject* py_kwnames) {
   arolla::python::DCheckPyGIL();

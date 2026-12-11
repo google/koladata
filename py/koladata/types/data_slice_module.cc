@@ -42,8 +42,8 @@ Args:
      "--\n\n"
      "Returns true iff `attr_name` can be accessed through "
      "`getattr(slice, attr_name)`."},
-    {"internal_get_reserved_attrs",
-     (PyCFunction)PyDataSliceModule_get_reserved_attrs, METH_NOARGS,
+    {"internal_get_reserved_attrs", PyDataSliceModule_get_reserved_attrs,
+     METH_NOARGS,
      "internal_get_reserved_attrs() -> frozenset[str]\n"
      "--\n\n"
      "Returns a set of reserved attributes without leading underscore."},

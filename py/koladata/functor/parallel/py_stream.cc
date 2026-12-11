@@ -280,7 +280,7 @@ PyObject* PyStream_make_reader(PyObject* self, PyObject* /*py_args*/) {
   return PyStreamReader_new(stream->MakeReader());
 }
 
-PyObject* PyStream_read_all(PyObject* self, PyObject** py_args,
+PyObject* PyStream_read_all(PyObject* self, PyObject* const* py_args,
                             Py_ssize_t nargs, PyObject* py_tuple_kwnames) {
   DCheckPyGIL();
   PyCancellationScope cancellation_scope;
@@ -397,7 +397,7 @@ PyObject* PyStream_read_all(PyObject* self, PyObject** py_args,
   return py_result.release();
 }
 
-PyObject* PyStream_yield_all(PyObject* self, PyObject** py_args,
+PyObject* PyStream_yield_all(PyObject* self, PyObject* const* py_args,
                              Py_ssize_t nargs, PyObject* py_tuple_kwnames) {
   DCheckPyGIL();
   // Check that self is a valid stream.

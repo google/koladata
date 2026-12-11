@@ -1061,7 +1061,7 @@ PyObject* absl_nullable PyDataSlice_unspecified(PyTypeObject*, PyObject*) {
   return WrapPyDataSlice(std::move(unspecified));
 }
 
-PyObject* absl_nullable PyDataSlice_debug_repr(PyObject* self) {
+PyObject* absl_nullable PyDataSlice_debug_repr(PyObject* self, PyObject*) {
   arolla::python::DCheckPyGIL();
   arolla::python::PyCancellationScope cancellation_scope;
   std::string debug_repr =
@@ -1310,7 +1310,7 @@ Returns:
      "Returns a format representation with a special support for non empty "
      "specification.\n\nDataSlice will be replaced with base64 encoded "
      "DataSlice.\nMust be used with kd.fstr or kde.fstr."},
-    {"_debug_repr", (PyCFunction)PyDataSlice_debug_repr, METH_NOARGS,
+    {"_debug_repr", PyDataSlice_debug_repr, METH_NOARGS,
      "_debug_repr($self, /)\n"
      "--\n\n"
      "Returns a string representation of the DataSlice for debugging "
@@ -1516,7 +1516,7 @@ PyObject* absl_nullable PyDataSliceModule_register_reserved_class_method_name(
 }
 
 PyObject* absl_nullable PyDataSliceModule_get_reserved_attrs(
-    PyObject* /*module*/) {
+    PyObject* /*module*/, PyObject* /*py_args*/) {
   arolla::python::DCheckPyGIL();
   const absl::flat_hash_set<absl::string_view>& attrs =
       PyDataSlice_GetReservedAttrsWithoutLeadingUnderscore();

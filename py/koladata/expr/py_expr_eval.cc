@@ -77,7 +77,7 @@ using ::arolla::python::WrapAsPyQValue;
 using ProvideDefaultCurrentExecutorScopeGuard =
     koladata::functor::parallel::ProvideDefaultCurrentExecutorScopeGuard;
 
-PyObject* absl_nullable PyEvalExpr(PyObject* /*self*/, PyObject** py_args,
+PyObject* absl_nullable PyEvalExpr(PyObject* /*self*/, PyObject* const* py_args,
                                    Py_ssize_t nargs, PyObject* py_kwnames) {
   DCheckPyGIL();
   PyCancellationScope cancellation_scope;
@@ -167,7 +167,7 @@ PyObject* absl_nullable PyGetCompilationCacheStats(PyObject* /*self*/,
   // NOLINTEND(google-runtime-int)
 }
 
-PyObject* absl_nullable PyEvalOp(PyObject* /*self*/, PyObject** py_args,
+PyObject* absl_nullable PyEvalOp(PyObject* /*self*/, PyObject* const* py_args,
                                  Py_ssize_t nargs, PyObject* py_kwnames) {
   DCheckPyGIL();
   PyCancellationScope cancellation_scope;
@@ -243,7 +243,8 @@ PyObject* absl_nullable PyEvalOp(PyObject* /*self*/, PyObject** py_args,
   return WrapAsPyQValue(std::move(result));
 }
 
-PyObject* absl_nullable PyEvalOrBindOp(PyObject* /*self*/, PyObject** py_args,
+PyObject* absl_nullable PyEvalOrBindOp(PyObject* /*self*/,
+                                       PyObject* const* py_args,
                                        Py_ssize_t nargs, PyObject* py_kwnames) {
   DCheckPyGIL();
   PyCancellationScope cancellation_scope;

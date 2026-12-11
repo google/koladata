@@ -25,14 +25,14 @@ namespace koladata::python {
 //
 // NOTE: This function relies on the compilation cache to reduce evaluation
 // costs.
-PyObject* absl_nullable PyEvalExpr(PyObject* /*self*/, PyObject** py_args,
+PyObject* absl_nullable PyEvalExpr(PyObject* /*self*/, PyObject* const* py_args,
                                    Py_ssize_t nargs, PyObject* py_kwnames);
 
 // Evaluates an operator on the provided arguments.
 //
 // NOTE: This function relies on the compilation cache to reduce evaluation
 // costs.
-PyObject* absl_nullable PyEvalOp(PyObject* /*self*/, PyObject** py_args,
+PyObject* absl_nullable PyEvalOp(PyObject* /*self*/, PyObject* const* py_args,
                                  Py_ssize_t nargs, PyObject* py_kwnames);
 
 // Evaluates an operator on the provided arguments (if all arguments are eager)
@@ -40,7 +40,8 @@ PyObject* absl_nullable PyEvalOp(PyObject* /*self*/, PyObject** py_args,
 //
 // NOTE: This function relies on the compilation cache to reduce evaluation
 // costs.
-PyObject* absl_nullable PyEvalOrBindOp(PyObject* /*self*/, PyObject** py_args,
+PyObject* absl_nullable PyEvalOrBindOp(PyObject* /*self*/,
+                                       PyObject* const* py_args,
                                        Py_ssize_t nargs, PyObject* py_kwnames);
 
 // Returns the constant representing the unspecified self input.
