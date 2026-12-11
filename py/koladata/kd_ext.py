@@ -21,17 +21,8 @@ import typing as _typing
 from koladata import kd as _kd
 from koladata.expr import tracing_mode as _tracing_mode
 from koladata.ext import kde_operators as _kde_operators
-from koladata.ext import nested_data as _nested_data
-from koladata.ext import npkd as _npkd
-from koladata.ext import pdkd as _pdkd
 from koladata.ext import py_cloudpickle as _py_cloudpickle
-from koladata.ext import vis as _vis
 from koladata.ext.contrib import functions as _contrib_functions
-from koladata.ext.functor import functor as _functor
-from koladata.ext.pseudo_random import pseudo_random as _pseudo_random
-from koladata.ext.storage import storage as _storage
-from koladata.ext.tqdm import kd_ext_tqdm as _kd_ext_tqdm
-from koladata.ext.view import kv as _kv
 from koladata.operators import eager_op_utils as _eager_op_utils
 
 _HAS_DYNAMIC_ATTRIBUTES = True
@@ -66,35 +57,120 @@ def _init_ops_and_containers():
 _init_ops_and_containers()
 
 
-def _load_functions(
-    namespace: str, module: _py_types.ModuleType | _py_types.SimpleNamespace
-):
-  """Injects the functions from the provided module."""
+def _load_functions(namespace: str, module: _py_types.ModuleType):
+  """Overrides an operator container with functions from the provided module."""
   fake_module = _py_types.SimpleNamespace(
       **{attr: getattr(module, attr) for attr in module.__dir__()}
   )
-  # If the name exists already, it means it is defined both in Expr
-  # operator and function. E.g. kd.obj/dict/list. We need to override the
-  # eager operator derived from Expr op with the function.
-  if namespace in globals():
-    return _dispatch(
-        eager=_eager_op_utils.add_overrides(globals()[namespace], fake_module),
-        tracing=getattr(_kde_operators.kde_ext, namespace),
-    )
-  else:
-    return _eager_only(fake_module)
+  return _dispatch(
+      eager=_eager_op_utils.add_overrides(globals()[namespace], fake_module),
+      tracing=getattr(_kde_operators.kde_ext, namespace),
+  )
 
 
-npkd = _load_functions('npkd', _npkd)
-pdkd = _load_functions('pdkd', _pdkd)
-nested_data = _load_functions('nested_data', _nested_data)
-storage = _load_functions('storage', _storage)
-vis = _load_functions('vis', _vis)
+# SimpleNamespace that lazily imports a Python module on first access
+# (unrelated to `kd_ext.lazy`, which exposes Arolla Expr operators).
+class _LazyImportNamespace(_py_types.SimpleNamespace):  # pylint: disable=missing-class-docstring
+  # Omit __init__ so SimpleNamespace.__reduce__ / copy.copy() keeps working.
+
+  def _load(self):
+    loader = self.__dict__.get('_loader')
+    if loader is not None:
+      mod = loader()
+      # Populate before popping '_loader' for thread-safe concurrent access.
+      self.__dict__.update({attr: getattr(mod, attr) for attr in mod.__dir__()})
+      self.__dict__.pop('_loader', None)
+
+  # Load the module docstring when inspect.getdoc() runs on an unloaded
+  # namespace.
+  @property
+  def __doc__(self) -> str | None:  # pyrefly: ignore[bad-override]
+    self._load()
+    return self.__dict__.get('__doc__', _py_types.SimpleNamespace.__doc__)
+
+  def __getattr__(self, name: str) -> _typing.Any:
+    self._load()
+    return super().__getattribute__(name)
+
+  def __dir__(self) -> list[str]:
+    self._load()
+    return list(self.__dict__)
+
+
+def _lazy_import_namespace(
+    loader: _typing.Callable[[], _py_types.ModuleType],
+):
+  return _eager_only(_LazyImportNamespace(_loader=loader))
+
+
+# pylint: disable=g-import-not-at-top
+@_lazy_import_namespace
+def npkd():
+  from koladata.ext import npkd as mod
+
+  return mod
+
+
+@_lazy_import_namespace
+def pdkd():
+  from koladata.ext import pdkd as mod
+
+  return mod
+
+
+@_lazy_import_namespace
+def nested_data():
+  from koladata.ext import nested_data as mod
+
+  return mod
+
+
+@_lazy_import_namespace
+def storage():
+  from koladata.ext.storage import storage as mod
+
+  return mod
+
+
+@_lazy_import_namespace
+def vis():
+  from koladata.ext import vis as mod
+
+  return mod
+
+
 contrib = _load_functions('contrib', _contrib_functions)
-kv = _load_functions('kv', _kv)
-pseudo_random = _load_functions('pseudo_random', _pseudo_random)
-tqdm = _load_functions('tqdm', _kd_ext_tqdm)
-functor = _load_functions('functor', _functor)
+
+
+@_lazy_import_namespace
+def kv():
+  from koladata.ext.view import kv as mod
+
+  return mod
+
+
+@_lazy_import_namespace
+def pseudo_random():
+  from koladata.ext.pseudo_random import pseudo_random as mod
+
+  return mod
+
+
+@_lazy_import_namespace
+def tqdm():
+  from koladata.ext.tqdm import kd_ext_tqdm as mod
+
+  return mod
+
+
+@_lazy_import_namespace
+def functor():
+  from koladata.ext.functor import functor as mod
+
+  return mod
+
+
+# pylint: enable=g-import-not-at-top
 
 
 lazy = _eager_only(_kde_operators.kde_ext)

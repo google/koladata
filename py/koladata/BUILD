@@ -156,3 +156,14 @@ py_test(
         "@com_google_arolla//py/arolla",
     ],
 )
+
+py_test(
+    name = "kd_ext_lazy_imports_test",
+    srcs = ["kd_ext_lazy_imports_test.py"],
+    deps = [
+        ":kd_ext",
+        "//py:python_path",
+        "//py/koladata/expr:tracing_mode",
+        "@com_google_absl_py//absl/testing:absltest",
+    ],
+)
