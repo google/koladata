@@ -47,6 +47,62 @@ absl::Status BuildPySequence(
     PyObject* absl_nullable target_class,
     absl::Span<const arolla::python::PyObjectPtr absl_nonnull> items);
 
+// Constructs Python key-value containers (`dict`, `types.SimpleNamespace`,
+// etc.).
+//
+// In the common case without circular references, callers skip `Preallocate`
+// and pass a null `slot` to `Build`, which allocates and initializes the
+// instance immediately (avoiding draining CPython's per-class inline-values
+// key cache when many instances are allocated before `__init__`). When breaking
+// circular references, callers can call `Preallocate` first to obtain an empty
+// instance and later pass that `slot` to `Build` to populate it in place.
+// One-phase factories return nullptr from `Preallocate` and do not support
+// circular references.
+//
+// Holds references to Python objects, so all operations (including destruction)
+// require holding the GIL.
+class PyKeyValueFactory {
+ public:
+  virtual ~PyKeyValueFactory() = default;
+
+  PyKeyValueFactory(const PyKeyValueFactory&) = delete;
+  PyKeyValueFactory& operator=(const PyKeyValueFactory&) = delete;
+
+  // Built-in singleton factory for plain Python dicts.
+  static const PyKeyValueFactory* absl_nonnull Dict();
+  // Built-in singleton factory for `types.SimpleNamespace`.
+  static absl::StatusOr<const PyKeyValueFactory* absl_nonnull>
+  SimpleNamespace();
+
+  // Returns true if `Build` requires keys to be Python `str` (when passed as
+  // keyword arguments or attributes), and false when arbitrary keys are
+  // accepted (e.g. `dict` targets).
+  bool requires_string_keys() const { return requires_string_keys_; }
+
+  // Optional Phase 1 (for circular references): returns an empty instance to be
+  // populated by `Build`, or nullptr if the factory constructs objects in one
+  // step.
+  virtual absl::StatusOr<arolla::python::PyObjectPtr absl_nullable>
+  Preallocate() const = 0;
+
+  // Phase 2: `slot` must be null or the result of `Preallocate`, and
+  // `keys.size()` must equal `values.size()`. If `slot` is not null, the
+  // pre-allocated instance is populated in place; otherwise, a new object is
+  // constructed and stored into `slot`.
+  virtual absl::Status Build(
+      arolla::python::PyObjectPtr absl_nullable& slot,
+      absl::Span<PyObject* absl_nonnull const> keys,
+      absl::Span<const arolla::python::PyObjectPtr absl_nonnull> values)
+      const = 0;
+
+ protected:
+  explicit PyKeyValueFactory(bool requires_string_keys)
+      : requires_string_keys_(requires_string_keys) {}
+
+ private:
+  bool requires_string_keys_;
+};
+
 }  // namespace koladata::python
 
 #endif  // PY_KOLADATA_BASE_PY_CONVERSIONS_PY_CONTAINER_FACTORY_H_

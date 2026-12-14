@@ -23,6 +23,12 @@ from koladata.base.py_conversions import testing_clib
 # Registers the conversion of raw Python exceptions from absl::Status.
 from koladata.types import data_slice as _
 
+PyKeyValueFactory = testing_clib.PyKeyValueFactory
+
+
+def _build(factory, keys, values):
+  return factory.build(factory.preallocate(), keys, values)
+
 
 class PySequenceTest(parameterized.TestCase):
 
@@ -80,13 +86,89 @@ class PySequenceTest(parameterized.TestCase):
       self.assertIs(res, slot)
 
   def test_tuple_rejects_preallocated_slot(self):
-    with self.assertRaisesRegex(ValueError, 'must be the result of Allocate'):
+    with self.assertRaisesRegex(
+        ValueError, 'must be the result of Preallocate'
+    ):
       testing_clib.build_py_sequence([], tuple, [1])
 
   @parameterized.named_parameters(('empty', []), ('non_empty', [1]))
   def test_list_rejects_non_list_slot(self, items):
-    with self.assertRaisesRegex(ValueError, 'must be the result of Allocate'):
+    with self.assertRaisesRegex(
+        ValueError, 'must be the result of Preallocate'
+    ):
       testing_clib.build_py_sequence({}, list, items)
+
+
+class PyKeyValueFactoryTest(parameterized.TestCase):
+
+  def test_dict_singleton(self):
+    factory = PyKeyValueFactory.dict()
+    self.assertFalse(factory.requires_string_keys())
+    self.assertEqual(factory.build(None, [1, 'b'], [2, 3]), {1: 2, 'b': 3})
+    self.assertEqual(factory.build(None, [], []), {})
+    self.assertEqual(_build(factory, [], []), {})
+    slot = factory.preallocate()
+    self.assertIs(type(slot), dict)
+    res = factory.build(slot, [1, 'b'], [slot, 3])
+    self.assertIs(res, slot)
+    self.assertIs(res[1], res)
+    self.assertEqual(res['b'], 3)
+
+  def test_simple_namespace_singleton(self):
+    factory = PyKeyValueFactory.simple_namespace()
+    self.assertTrue(factory.requires_string_keys())
+    self.assertEqual(
+        factory.build(None, ['a', 'b'], [1, 2]),
+        types.SimpleNamespace(a=1, b=2),
+    )
+    self.assertEqual(factory.build(None, [], []), types.SimpleNamespace())
+    self.assertEqual(_build(factory, [], []), types.SimpleNamespace())
+    slot = factory.preallocate()
+    self.assertIs(type(slot), types.SimpleNamespace)
+    res = factory.build(slot, ['self_ref', 'b'], [slot, 3])
+    self.assertIs(res, slot)
+    self.assertIs(res.self_ref, res)
+    self.assertEqual(res.b, 3)
+
+  def test_simple_namespace_requires_string_names(self):
+    factory = PyKeyValueFactory.simple_namespace()
+    with self.assertRaisesRegex(TypeError, 'must be strings'):
+      _build(factory, [1], [2])
+
+  def test_simple_namespace_dunder_keys(self):
+    factory = PyKeyValueFactory.simple_namespace()
+    res = factory.build(None, ['__dict__', '__class__'], [1, 2])
+    self.assertEqual(
+        res, types.SimpleNamespace(**{'__dict__': 1, '__class__': 2})
+    )
+
+  @parameterized.parameters(
+      (PyKeyValueFactory.dict, [], ['a'], [1]),
+      (PyKeyValueFactory.dict, [], [], []),
+      (PyKeyValueFactory.simple_namespace, {}, ['a'], [1]),
+      (PyKeyValueFactory.simple_namespace, {}, [], []),
+  )
+  def test_singleton_rejects_invalid_slot(
+      self, get_factory, wrong_slot, keys, values
+  ):
+    with self.assertRaisesRegex(
+        ValueError, 'must be the result of Preallocate'
+    ):
+      get_factory().build(wrong_slot, keys, values)
+
+  @parameterized.parameters(
+      (PyKeyValueFactory.dict, ['a', 'b'], [1]),
+      (PyKeyValueFactory.dict, ['a'], [1, 2]),
+      (PyKeyValueFactory.simple_namespace, ['a', 'b'], [1]),
+      (PyKeyValueFactory.simple_namespace, ['a'], [1, 2]),
+  )
+  def test_mismatched_keys_and_values_length(self, get_factory, keys, values):
+    with self.assertRaisesRegex(ValueError, 'same size'):
+      get_factory().build(None, keys, values)
+
+  def test_dict_unhashable_key_error(self):
+    with self.assertRaisesRegex(TypeError, 'unhashable'):
+      _build(PyKeyValueFactory.dict(), [[]], [1])
 
 
 if __name__ == '__main__':

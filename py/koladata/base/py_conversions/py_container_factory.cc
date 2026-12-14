@@ -19,21 +19,63 @@
 #include <cstddef>
 #include <utility>
 
+#include "absl/base/no_destructor.h"
 #include "absl/base/nullability.h"
 #include "absl/status/status.h"
 #include "arolla/util/status_macros_backport.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "py/arolla/py_utils/py_utils.h"
+#include "py/koladata/base/py_conversions/dataclasses_util.h"
 
 namespace koladata::python {
 namespace {
 
 using ::arolla::python::PyObjectPtr;
+using ::arolla::python::TypeError;
 
 constexpr absl::string_view kInvalidSlotError =
-    "slot passed to Build must be the result of Allocate()";
+    "slot passed to Build must be the result of Preallocate()";
+
+absl::Status PopulateDict(PyObject* absl_nonnull dict,
+                          absl::Span<PyObject* absl_nonnull const> keys,
+                          absl::Span<const PyObjectPtr absl_nonnull> values) {
+  for (size_t i = 0; i < keys.size(); ++i) {
+    if (PyDict_SetItem(dict, keys[i], values[i].get()) < 0) {
+      return arolla::python::StatusWithRawPyErr(
+          absl::StatusCode::kInternal, "could not set an item in a dict");
+    }
+  }
+  return absl::OkStatus();
+}
+
+absl::StatusOr<PyObjectPtr> MakeDict(
+    absl::Span<PyObject* absl_nonnull const> keys,
+    absl::Span<const PyObjectPtr absl_nonnull> values) {
+  PyObjectPtr dict = PyObjectPtr::Own(PyDict_New());
+  if (dict == nullptr) {
+    return arolla::python::StatusWithRawPyErr(absl::StatusCode::kInternal,
+                                              "could not create a new dict");
+  }
+  RETURN_IF_ERROR(PopulateDict(dict.get(), keys, values));
+  return dict;
+}
+
+absl::StatusOr<PyObjectPtr> AllocateTypeInstance(PyObject* absl_nonnull cls) {
+  // The empty tuple is a singleton in CPython.
+  static PyObject* empty_tuple = PyTuple_New(0);
+  auto* type = reinterpret_cast<PyTypeObject*>(cls);
+  PyObjectPtr instance =
+      PyObjectPtr::Own(type->tp_new(type, empty_tuple, nullptr));
+  if (instance == nullptr) {
+    return arolla::python::StatusWithRawPyErr(
+        absl::StatusCode::kInvalidArgument,
+        absl::StrCat("could not allocate an instance of ", type->tp_name));
+  }
+  return instance;
+}
 
 // If `type_or_alias` is a generic alias (`types.GenericAlias` or
 // `typing._GenericAlias`, e.g. `list[int]`, `typing.Tuple[int, ...]`), returns
@@ -71,6 +113,93 @@ absl::StatusOr<bool> IsTupleTargetClass(PyObject* absl_nullable target_class) {
   ASSIGN_OR_RETURN(PyObjectPtr decayed_class, DecayGenericAlias(target_class));
   return decayed_class.get() == reinterpret_cast<PyObject*>(&PyTuple_Type);
 }
+
+absl::Status CheckKeysAndValuesSize(
+    absl::Span<PyObject* absl_nonnull const> keys,
+    absl::Span<const PyObjectPtr absl_nonnull> values) {
+  if (keys.size() != values.size()) {
+    return absl::InternalError("keys and values must have the same size");
+  }
+  return absl::OkStatus();
+}
+
+// Plain `dict`; allocated with `PyDict_New` and populated in place with
+// `PyDict_SetItem`.
+class DictFactory final : public PyKeyValueFactory {
+ public:
+  DictFactory() : PyKeyValueFactory(/*requires_string_keys=*/false) {}
+
+  absl::StatusOr<PyObjectPtr absl_nullable> Preallocate() const final {
+    arolla::python::DCheckPyGIL();
+    return MakeDict({}, {});
+  }
+
+  absl::Status Build(
+      PyObjectPtr absl_nullable& slot,
+      absl::Span<PyObject* absl_nonnull const> keys,
+      absl::Span<const PyObjectPtr absl_nonnull> values) const final {
+    arolla::python::DCheckPyGIL();
+    RETURN_IF_ERROR(CheckKeysAndValuesSize(keys, values));
+    if (slot != nullptr) {
+      if (!PyDict_CheckExact(slot.get())) {
+        return absl::InternalError(kInvalidSlotError);
+      }
+      return PopulateDict(slot.get(), keys, values);
+    }
+    ASSIGN_OR_RETURN(slot, MakeDict(keys, values));
+    return absl::OkStatus();
+  }
+};
+
+// `types.SimpleNamespace`; allocated with `tp_new` and populated directly via
+// its instance `__dict__`.
+class SimpleNamespaceFactory final : public PyKeyValueFactory {
+ public:
+  explicit SimpleNamespaceFactory(PyObjectPtr cls)
+      : PyKeyValueFactory(/*requires_string_keys=*/true),
+        cls_(std::move(cls)) {}
+
+  absl::StatusOr<PyObjectPtr absl_nullable> Preallocate() const final {
+    arolla::python::DCheckPyGIL();
+    return AllocateTypeInstance(cls_.get());
+  }
+
+  absl::Status Build(
+      PyObjectPtr absl_nullable& slot,
+      absl::Span<PyObject* absl_nonnull const> keys,
+      absl::Span<const PyObjectPtr absl_nonnull> values) const final {
+    arolla::python::DCheckPyGIL();
+    RETURN_IF_ERROR(CheckKeysAndValuesSize(keys, values));
+    if (slot == nullptr) {
+      ASSIGN_OR_RETURN(slot, AllocateTypeInstance(cls_.get()));
+    } else if (!Py_IS_TYPE(slot.get(),
+                           reinterpret_cast<PyTypeObject*>(cls_.get()))) {
+      return absl::InternalError(kInvalidSlotError);
+    }
+    PyObjectPtr ns_dict =
+        PyObjectPtr::Own(PyObject_GenericGetDict(slot.get(), nullptr));
+    if (ns_dict == nullptr) {
+      return arolla::python::StatusWithRawPyErr(
+          absl::StatusCode::kInternal,
+          "could not get __dict__ from SimpleNamespace");
+    }
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (!PyUnicode_Check(keys[i])) {
+        return TypeError(
+            "keys must be strings when passed as keyword arguments");
+      }
+      if (PyDict_SetItem(ns_dict.get(), keys[i], values[i].get()) < 0) {
+        return arolla::python::StatusWithRawPyErr(
+            absl::StatusCode::kInternal,
+            "could not set attribute on SimpleNamespace");
+      }
+    }
+    return absl::OkStatus();
+  }
+
+ private:
+  PyObjectPtr cls_;
+};
 
 }  // namespace
 
@@ -133,6 +262,20 @@ absl::Status BuildPySequence(PyObjectPtr absl_nullable& slot,
   }
   slot = std::move(list);
   return absl::OkStatus();
+}
+
+const PyKeyValueFactory* absl_nonnull PyKeyValueFactory::Dict() {
+  static const absl::NoDestructor<DictFactory> kFactory;
+  return kFactory.get();
+}
+
+absl::StatusOr<const PyKeyValueFactory* absl_nonnull>
+PyKeyValueFactory::SimpleNamespace() {
+  arolla::python::DCheckPyGIL();
+  ASSIGN_OR_RETURN(PyObject * simple_namespace_type, GetSimpleNamespaceType());
+  static absl::NoDestructor<SimpleNamespaceFactory> factory(
+      PyObjectPtr::NewRef(simple_namespace_type));
+  return factory.get();
 }
 
 }  // namespace koladata::python

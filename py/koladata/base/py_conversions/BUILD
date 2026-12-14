@@ -147,9 +147,12 @@ cc_library(
     srcs = ["py_container_factory.cc"],
     hdrs = ["py_container_factory.h"],
     deps = [
+        ":dataclasses_util",
+        "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
         "@com_google_arolla//arolla/util:status_backport",

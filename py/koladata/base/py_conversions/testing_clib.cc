@@ -32,6 +32,15 @@ namespace koladata::python {
 namespace {
 namespace py = pybind11;
 
+std::vector<PyObject*> ToPyObjects(absl::Span<const py::handle> handles) {
+  std::vector<PyObject*> res;
+  res.reserve(handles.size());
+  for (const auto& h : handles) {
+    res.push_back(h.ptr());
+  }
+  return res;
+}
+
 std::vector<arolla::python::PyObjectPtr> ToPyObjectPtrs(
     absl::Span<const py::handle> handles) {
   std::vector<arolla::python::PyObjectPtr> res;
@@ -67,6 +76,39 @@ PYBIND11_MODULE(testing_clib, m) {
               ToPyObjectPtrs(items)));
           return py::reinterpret_steal<py::object>(py_slot.release());
         });
+
+  py::class_<PyKeyValueFactory>(m, "PyKeyValueFactory")
+      .def_static("dict", &PyKeyValueFactory::Dict,
+                  py::return_value_policy::reference)
+      .def_static(
+          "simple_namespace",
+          []() {
+            return arolla::python::pybind11_unstatus_or(
+                PyKeyValueFactory::SimpleNamespace());
+          },
+          py::return_value_policy::reference)
+      .def("requires_string_keys", &PyKeyValueFactory::requires_string_keys)
+      .def("preallocate",
+           [](const PyKeyValueFactory& self) -> py::object {
+             arolla::python::PyObjectPtr res =
+                 arolla::python::pybind11_unstatus_or(self.Preallocate());
+             if (res == nullptr) {
+               return py::none();
+             }
+             return py::reinterpret_steal<py::object>(res.release());
+           })
+      .def("build",
+           [](const PyKeyValueFactory& self, py::handle slot,
+              absl::Span<const py::handle> keys,
+              absl::Span<const py::handle> values) -> py::object {
+             arolla::python::PyObjectPtr py_slot;
+             if (!slot.is_none()) {
+               py_slot = arolla::python::PyObjectPtr::NewRef(slot.ptr());
+             }
+             arolla::python::pybind11_throw_if_error(self.Build(
+                 py_slot, ToPyObjects(keys), ToPyObjectPtrs(values)));
+             return py::reinterpret_steal<py::object>(py_slot.release());
+           });
 
   py::class_<DataClassesUtil>(m, "DataClassesUtil")
       .def(py::init<>())
