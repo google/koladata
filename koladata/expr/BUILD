@@ -14,6 +14,7 @@
 
 # Arolla expression tools for Koda.
 
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 
@@ -182,5 +183,30 @@ cc_test(
         "@com_google_arolla//arolla/util",
         "@com_google_arolla//arolla/util/testing",
         "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_binary(
+    name = "expr_eval_benchmarks",
+    testonly = 1,
+    srcs = ["expr_eval_benchmarks.cc"],
+    deps = [
+        ":expr_eval",
+        ":init",
+        "//koladata:data_bag",
+        "//koladata:data_slice",
+        "//koladata:data_slice_qtype",
+        "//koladata:object_factories",
+        "//koladata:test_utils",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_arolla//arolla/expr",
+        "@com_google_arolla//arolla/expr/operators/all",
+        "@com_google_arolla//arolla/qexpr/operators/all",
+        "@com_google_arolla//arolla/qtype",
+        "@com_google_arolla//arolla/util",
+        "@com_google_benchmark//:benchmark_main",
+        "@com_google_googletest//:gtest",
     ],
 )
