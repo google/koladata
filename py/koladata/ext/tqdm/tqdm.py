@@ -77,7 +77,10 @@ class tqdm(_tqdm_auto.tqdm):  # pylint: disable=invalid-name  # pyrefly: ignore[
     # We rely on super().__init__ calling self.refresh() to natively trigger
     # our display() and _set_progress() hooks to broadcast the initial state.
     # This happens immediately unless delay > 0 is passed.
-    super().__init__(*args, **kwargs)
+    # Hold tqdm's global lock across init to avoid a tqdm.std init/close race
+    # (b/597210307).
+    with self.get_lock():
+      super().__init__(*args, **kwargs)
 
   def _get_configured_kwargs(
       self, kwargs: dict[str, Any], is_notebook: bool

@@ -14,11 +14,11 @@
 
 """Tests for the generic tqdm progress reporting library."""
 
+import concurrent.futures
 import io
 from unittest import mock
 
 from absl.testing import absltest
-
 from koladata.ext.tqdm import context as tqdm_context
 from koladata.ext.tqdm import tqdm as kd_tqdm
 from koladata.ext.tqdm import types as tqdm_types
@@ -375,6 +375,42 @@ class TqdmTest(absltest.TestCase):
   def test_set_metrics_noop_on_non_kd_tqdm(self):
     plain_bar = object()
     kd_tqdm.set_metrics(plain_bar, {'active': 1.0}, refresh=True)
+
+  def test_concurrent_init_and_close_with_20_bars_has_no_sp_race(self):
+    """Creating a bar at pos>=19 while closing another bar does not race."""
+    bars = [kd_tqdm.tqdm(total=10, file=io.StringIO()) for _ in range(19)]
+    orig_status_printer = kd_tqdm.tqdm.status_printer
+    acquired_in_gap: list[bool] = []
+    close_futures: list[concurrent.futures.Future[None]] = []
+
+    def try_acquire_lock() -> bool:
+      # TqdmDefaultWriteLock.acquire() returns None (and its mp_lock takes
+      # `block=`, not `blocking=`), so probe the underlying thread RLock.
+      th_lock = kd_tqdm.tqdm.get_lock().th_lock
+      acquired = th_lock.acquire(blocking=False)
+      if acquired:
+        th_lock.release()
+      return acquired
+
+    try:
+      with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+
+        def checking_status_printer(fp):
+          acquired_in_gap.append(
+              executor.submit(try_acquire_lock).result(timeout=10.0)
+          )
+          close_futures.append(executor.submit(bars[0].close))
+          return orig_status_printer(fp)
+
+        with mock.patch.object(
+            kd_tqdm.tqdm, 'status_printer', side_effect=checking_status_printer
+        ):
+          bars.append(kd_tqdm.tqdm(total=10, file=io.StringIO()))
+        self.assertEqual(acquired_in_gap, [False])
+        close_futures[0].result(timeout=10.0)
+    finally:
+      for bar in bars:
+        bar.close()
 
 
 if __name__ == '__main__':
