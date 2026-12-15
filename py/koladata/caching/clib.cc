@@ -122,18 +122,26 @@ class LruCacheWrapper {
 
     ASSIGN_OR_RETURN(auto schema, std::move(schema_agg).Get());
     DataBagPtr db;
+    DataSlice::Wholeness wholeness = DataSlice::Wholeness::kNotWhole;
     if (extract_and_track_size_) {
-      // If we did per element extraction in Set, we merge them back.
+      // If we did per element extraction in Set, we merge them back. Each
+      // cached value was already extracted, so the merged bag contains only
+      // data reachable from `res` and can be marked whole to avoid redundant
+      // extraction on subsequent coalesces.
       ASSIGN_OR_RETURN(db, bags.GetCommonOrMergedDb());
+      if (db != nullptr) {
+        wholeness = DataSlice::Wholeness::kWhole;
+      }
     } else {
       // If there was no extraction, then we attach fallbacks instead of merging
       // for performance reasons. We expect that in most cases there will be
       // only one bag anyway.
       db = bags.GetBagWithFallbacks();
     }
-    ASSIGN_OR_RETURN(DataSlice res, DataSlice::Create(std::move(bldr).Build(),
-                                                      keys_slice.GetShape(),
-                                                      schema, std::move(db)));
+    ASSIGN_OR_RETURN(
+        DataSlice res,
+        DataSlice::Create(std::move(bldr).Build(), keys_slice.GetShape(),
+                          schema, std::move(db), wholeness));
     return TypedValue::FromValue(std::move(res));
   }
 

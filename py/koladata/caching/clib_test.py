@@ -250,6 +250,17 @@ class LruCacheTest(parameterized.TestCase):
     ):
       _ = cache[kd.uuid(x=kd.slice([1, 2, 3]))]
 
+  def test_extract_and_track_size_get_result_is_whole(self):
+    cache = clib.LruCache(capacity=10000, extract_and_track_size=True)
+    k1, k2 = kd.uuid(w=1), kd.uuid(w=2)
+    cache[kd.slice([k1, k2])] = kd.slice([kd.obj(x=1), kd.obj(x=2)])
+
+    res = cache[kd.slice([k1, k2])]
+    # Whole slices skip extraction and return the exact same DataBag.
+    self.assertEqual(
+        res.extract().get_bag().fingerprint, res.get_bag().fingerprint
+    )
+
 
 if __name__ == '__main__':
   absltest.main()
