@@ -71,11 +71,23 @@ class FileSystemInteraction(fs_interface.FileSystemInterface):
   def bulk_write(self, files: Mapping[str, bytes]) -> dict[str, str]:
     errors: dict[str, str] = {}
     for filepath, data in files.items():
+      # Only unlink the target if open() succeeded, so open() failures (e.g.,
+      # EACCES or EISDIR) never remove a pre-existing file or directory.
+      opened = False
       try:
         with open(filepath, 'wb') as f:
+          opened = True
           f.write(data)
       except OSError as e:
-        errors[filepath] = str(e)
+        err_msg = str(e)
+        if opened:
+          try:
+            os.remove(filepath)
+          except FileNotFoundError:
+            pass
+          except OSError as cleanup_err:
+            err_msg = f'{err_msg} (cleanup failed: {cleanup_err})'
+        errors[filepath] = err_msg
     return errors
 
   def open(self, filepath: str, mode: str) -> IO[bytes | str]:

@@ -12,7 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import builtins
+import errno
+import io
 import os
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -251,6 +255,128 @@ class FsImplementationTest(parameterized.TestCase):
         for dirpath, dirnames, filenames in fs.walk(test_dir)
     }
     self.assertEqual(walked, {test_dir: ([], ['regular.txt'])})
+
+  @parameterized.named_parameters(
+      ('write_error', False),
+      ('close_error', True),
+  )
+  def test_bulk_write_removes_partial_file_on_write_or_close_error(
+      self, fail_on_close: bool
+  ):
+    fs = fs_implementation.FileSystemInteraction()
+    filepath = os.path.join(self.create_tempdir().full_path, 'out.bin')
+    enospc = OSError(errno.ENOSPC, 'No space left on device')
+    real_open = builtins.open
+
+    class _ErrorFile:
+
+      def __init__(self, real_file):
+        self._real_file = real_file
+
+      def __enter__(self):
+        return self
+
+      def write(self, data):
+        if not fail_on_close:
+          raise enospc
+        return self._real_file.write(data)
+
+      def __exit__(self, exc_type, exc_val, exc_tb):
+        self._real_file.close()
+        if fail_on_close and exc_type is None:
+          raise enospc
+        return False
+
+    def fake_open(*args, **kwargs):
+      return _ErrorFile(real_open(*args, **kwargs))
+
+    with mock.patch.object(
+        builtins, 'open', side_effect=fake_open, autospec=True
+    ):
+      errors = fs.bulk_write({filepath: b'payload'})
+
+    self.assertEqual(set(errors.keys()), {filepath})
+    self.assertIn('No space left on device', errors[filepath])
+    self.assertFalse(os.path.exists(filepath))
+
+  def test_bulk_write_does_not_remove_existing_file_when_open_fails(self):
+    fs = fs_implementation.FileSystemInteraction()
+    test_dir = self.create_tempdir().full_path
+    ok_file = os.path.join(test_dir, 'ok.txt')
+    existing_file = os.path.join(test_dir, 'keep.txt')
+    with open(existing_file, 'wb') as f:
+      f.write(b'keep_me')
+    real_open = builtins.open
+
+    def fake_open(path, *args, **kwargs):
+      if path == existing_file:
+        raise PermissionError(errno.EACCES, 'Permission denied')
+      return real_open(path, *args, **kwargs)
+
+    with mock.patch.object(
+        builtins, 'open', side_effect=fake_open, autospec=True
+    ):
+      # Write a succeeding file first to verify the `opened` guard resets
+      # per iteration and does not unlink `existing_file` when open() fails.
+      errors = fs.bulk_write({ok_file: b'ok', existing_file: b'overwrite'})
+
+    self.assertEqual(set(errors.keys()), {existing_file})
+    self.assertNotIn('cleanup failed', errors[existing_file])
+    with open(ok_file, 'rb') as f:
+      self.assertEqual(f.read(), b'ok')
+    with open(existing_file, 'rb') as f:
+      self.assertEqual(f.read(), b'keep_me')
+
+  def test_bulk_write_does_not_remove_existing_directory(self):
+    fs = fs_implementation.FileSystemInteraction()
+    existing_dir = os.path.join(self.create_tempdir().full_path, 'existing_dir')
+    os.mkdir(existing_dir)
+
+    errors = fs.bulk_write({existing_dir: b'data'})
+
+    self.assertEqual(set(errors.keys()), {existing_dir})
+    self.assertNotIn('cleanup failed', errors[existing_dir])
+    self.assertTrue(os.path.isdir(existing_dir))
+
+  @parameterized.named_parameters(
+      (
+          'cleanup_os_error',
+          PermissionError('Read-only file system'),
+          'cleanup failed: Read-only file system',
+      ),
+      (
+          'cleanup_file_not_found',
+          FileNotFoundError('Already removed'),
+          None,
+      ),
+  )
+  def test_bulk_write_preserves_write_error_on_cleanup_error(
+      self, cleanup_error: OSError, expected_cleanup_msg: str | None
+  ):
+    fs = fs_implementation.FileSystemInteraction()
+    filepath = os.path.join(self.create_tempdir().full_path, 'out.bin')
+    fake_file = mock.create_autospec(io.BufferedWriter, instance=True)
+    fake_file.__enter__.return_value = fake_file
+    fake_file.write.side_effect = OSError(
+        errno.ENOSPC, 'No space left on device'
+    )
+
+    with (
+        mock.patch.object(
+            builtins, 'open', return_value=fake_file, autospec=True
+        ),
+        mock.patch.object(
+            os, 'remove', side_effect=cleanup_error, autospec=True
+        ),
+    ):
+      errors = fs.bulk_write({filepath: b'abc'})
+
+    self.assertEqual(set(errors.keys()), {filepath})
+    self.assertIn('No space left on device', errors[filepath])
+    if expected_cleanup_msg is not None:
+      self.assertIn(expected_cleanup_msg, errors[filepath])
+    else:
+      self.assertNotIn('cleanup failed', errors[filepath])
 
 
 if __name__ == '__main__':
