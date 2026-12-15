@@ -227,6 +227,9 @@ def qvalue_to_py(qvalue: arolla.abc.QValue) -> ast.expr:
         keywords=[],
     )
 
+  if qvalue.qtype == kd.qtypes.ELLIPSIS:
+    return ast.Constant(value=...)
+
   if isinstance(qvalue, arolla.types.Slice):
     return ast.Slice(
         lower=None
@@ -968,6 +971,37 @@ class _Expr2PyAst:
           value=self._convert_node(node.node_deps[0]),
           # TODO: Support operator kd.tuples.slice as ast.Slice.
           slice=self._convert_node(node.node_deps[1]),
+      )
+
+    elif kd.optools.equiv_to_op(node.op, kd.lazy.slices.subslice):
+      ds_node = node.node_deps[0]
+      ds_ast = self._convert_node(ds_node)
+      # Scalar literals like `kd.item(42)` or `kd.item(3.14)` convert to bare
+      # Python literals (`42`, `3.14`) which do not have a `.S` attribute.
+      # NOTE: For simplicity, wrap all 0-dim DataSlice literals in `kd.item`
+      # even when `_convert_node` already emits a `kd.*` expression (e.g.,
+      # `kd.int64(42)`).
+      if (
+          isinstance(ds_node.qvalue, kd.types.DataSlice)
+          and ds_node.qvalue.get_ndim() == 0
+      ):
+        ds_ast = ast.Call(
+            func=ast.Name(id='kd.item', ctx=ast.Load()),
+            args=[ds_ast],
+            keywords=[],
+        )
+      slices = [self._convert_node(dep) for dep in node.node_deps[1:]]
+      ast_node = ast.Subscript(
+          value=ast.Attribute(
+              value=ds_ast,
+              attr='S',
+              ctx=ast.Load(),
+          ),
+          # TODO: Support operator kd.tuples.slice as ast.Slice.
+          slice=slices[0]
+          if len(slices) == 1
+          else ast.Tuple(elts=slices, ctx=ast.Load()),
+          ctx=ast.Load(),
       )
 
     elif kd.optools.equiv_to_op(node.op, kd.lazy.slices.item):  # pyrefly: ignore[bad-argument-type]

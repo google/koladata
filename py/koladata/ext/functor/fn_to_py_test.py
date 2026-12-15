@@ -613,6 +613,23 @@ class FnToPyTest(absltest.TestCase):
     ds = kd.slice([kd.obj(x=10), kd.dict({'x': 20})], schema=kd.OBJECT)
     kd.testing.assert_equal(namespace['top'](ds), fn(ds))
 
+  def test_fn_to_py_with_subslice(self):
+    def compute(x):
+      return x.S[..., :-1]
+
+    fn = kd.fn(compute)
+    result = fn_to_py.fn_to_py(fn)
+
+    expected_code = _MODULE_DOCSTRING + textwrap.dedent("""
+        from arolla import arolla
+        from koladata import kd
+        from koladata import kd_ext
+
+        def top(x):
+            return x.S[..., :-1]""")
+    code = ast.unparse(result)
+    self.assertEqual(code, expected_code)
+
 
 if __name__ == '__main__':
   absltest.main()

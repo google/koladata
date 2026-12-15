@@ -87,6 +87,7 @@ qtypes = _same_when_tracing(_py_types.SimpleNamespace(__doc__=_qtypes.__doc__))
 qtypes.DATA_SLICE = _qtypes.DATA_SLICE
 qtypes.NON_DETERMINISTIC_TOKEN = _qtypes.NON_DETERMINISTIC_TOKEN
 qtypes.DATA_BAG = _qtypes.DATA_BAG
+qtypes.ELLIPSIS = _qtypes.ELLIPSIS
 qtypes.EXECUTOR = _qtypes.EXECUTOR
 
 ### Tools for defining operators.

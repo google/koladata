@@ -853,6 +853,7 @@ class KdTest(absltest.TestCase):
   def test_qtypes(self):
     kd.testing.assert_equal(kd.item(1).qtype, kd.qtypes.DATA_SLICE)
     kd.testing.assert_equal(kd.mutable_bag().qtype, kd.qtypes.DATA_BAG)
+    kd.testing.assert_equal(kd.optools.as_qvalue(...).qtype, kd.qtypes.ELLIPSIS)
 
     @kd.trace_as_fn(return_type_as=arolla.INT32)
     def get_data_slice():

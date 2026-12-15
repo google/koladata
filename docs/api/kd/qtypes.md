@@ -17,6 +17,10 @@
 
 <pre class="no-copy"><code class="lang-text no-auto-prettify">QType for DataSlice.</code></pre>
 
+### `kd.qtypes.ELLIPSIS` {#kd.qtypes.ELLIPSIS}
+
+<pre class="no-copy"><code class="lang-text no-auto-prettify">QType for Ellipsis.</code></pre>
+
 ### `kd.qtypes.EXECUTOR` {#kd.qtypes.EXECUTOR}
 
 <pre class="no-copy"><code class="lang-text no-auto-prettify">QType for Executor.</code></pre>

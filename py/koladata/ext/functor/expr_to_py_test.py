@@ -21,7 +21,6 @@ from absl.testing import absltest
 from absl.testing import parameterized
 from arolla import arolla
 from koladata import kd
-
 from koladata.ext.functor import expr_to_py
 
 
@@ -132,7 +131,7 @@ class QValueToPyTest(parameterized.TestCase):
       ),
       (
           kd.slice([[1, 'str'], [1.5]]),
-          'kd.slice([[1, \'str\'], [1.5]], schema=kd.OBJECT)',
+          "kd.slice([[1, 'str'], [1.5]], schema=kd.OBJECT)",
       ),
       (
           kd.slice([[1, 2], [1.5]], schema=kd.OBJECT),
@@ -154,6 +153,8 @@ class QValueToPyTest(parameterized.TestCase):
       ),
       # Arolla unspecified
       (arolla.unspecified(), 'arolla.unspecified()'),
+      # Ellipsis
+      (kd.optools.as_qvalue(...), '...'),
   )
   def test_qvalue_to_py(self, qvalue, expected_code):
     ast_node = expr_to_py.qvalue_to_py(qvalue)
@@ -356,6 +357,99 @@ class ExprToPyTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
       dict(
+          testcase_name='single_index',
+          expr=kd.I.x.S[0],
+          expected_return='return x.S[0]',
+      ),
+      dict(
+          testcase_name='single_slice',
+          expr=kd.I.x.S[:-1],
+          expected_return='return x.S[:-1]',
+      ),
+      dict(
+          testcase_name='slice_bounds_and_step',
+          expr=kd.I.x.S[1:5:2],
+          expected_return='return x.S[1:5:2]',
+      ),
+      dict(
+          testcase_name='multi_dim',
+          expr=kd.I.x.S[1:, :-1],
+          expected_return='return x.S[1:, :-1]',
+      ),
+      dict(
+          testcase_name='ellipsis',
+          expr=kd.I.x.S[..., 0],
+          expected_return='return x.S[..., 0]',
+      ),
+      dict(
+          testcase_name='nested_subslice',
+          expr=kd.I.x.S[kd.I.x.S[0], :],
+          expected_return='return x.S[x.S[0], :]',
+      ),
+      dict(
+          testcase_name='kd_subslice_op',
+          expr=kd.lazy.slices.subslice(kd.I.x, slice(1, -1)),
+          expected_return='return x.S[1:-1]',
+      ),
+      dict(
+          testcase_name='empty_subslice',
+          expr=kd.lazy.slices.subslice(kd.I.x),
+          expected_return='return x.S[()]',
+      ),
+      dict(
+          testcase_name='expr_slice',
+          expr=kd.I.x.S[kd.lazy.index(kd.I.x) : kd.lazy.index(kd.I.x) + 1],
+          expected_return=(
+              '_1 = kd.index(x, -1)\n'
+              'return x.S[kd.tuples.slice(_1, _1 + 1, arolla.unspecified())]'
+          ),
+      ),
+      dict(
+          testcase_name='full_slice',
+          expr=kd.I.x.S[:],
+          expected_return='return x.S[:]',
+      ),
+      dict(
+          testcase_name='slice_start_stop',
+          expr=kd.I.x.S[1:2],
+          expected_return='return x.S[1:2]',
+      ),
+      dict(
+          testcase_name='ellipsis_only',
+          expr=kd.I.x.S[...],
+          expected_return='return x.S[...]',
+      ),
+      dict(
+          testcase_name='list_indexing',
+          expr=kd.I.x.L[0],
+          expected_return='return x.S[0, ...]',
+      ),
+      dict(
+          testcase_name='scalar_literal_subslice',
+          expr=kd.expr.literal(kd.item(42)).S[...],
+          expected_return='return kd.item(42).S[...]',
+      ),
+      dict(
+          testcase_name='scalar_int64_literal_subslice',
+          expr=kd.expr.literal(kd.int64(42)).S[...],
+          expected_return='return kd.item(kd.int64(42)).S[...]',
+      ),
+      dict(
+          testcase_name='slice_literal_subslice',
+          expr=kd.expr.literal(kd.slice([1, 2])).S[0],
+          expected_return='return kd.slice([1, 2]).S[0]',
+      ),
+  )
+  def test_subslice_operator(self, expr, expected_return):
+    sig = inspect.signature(lambda x: None)
+    ast_node = expr_to_py.expr_to_py(expr, 'my_func', sig, set())
+    expected_code = 'def my_func(x):\n' + textwrap.indent(
+        expected_return, '    '
+    )
+    self.assertEqual(ast.unparse(ast_node), expected_code)
+
+  @parameterized.named_parameters(
+      dict(
           testcase_name='single_positional',
           fn=lambda x: None,
           expected_code='def f(x):\n    return x',
@@ -373,9 +467,7 @@ class ExprToPyTest(parameterized.TestCase):
       dict(
           testcase_name='multiple_defaults',
           fn=lambda x, y=2, z=False, w=b'x', v='x': None,
-          expected_code=(
-              'def f(x, y=2, z=False, w=b\'x\', v=\'x\'):\n    return x'
-          ),
+          expected_code="def f(x, y=2, z=False, w=b'x', v='x'):\n    return x",
       ),
       dict(
           testcase_name='keyword_only',
