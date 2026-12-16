@@ -32,13 +32,13 @@ namespace koladata::internal {
 // to `target_schema` in `target_schema_databag`, populating `new_databag` with
 // the cast data and schemas in a single vectorized BFS pass.
 //
-// Supports uniform struct slices (entities, lists, and dicts) cast to a
-// non-implicit, non-`NoFollow` struct `target_schema`, extracting the target
-// schema graph from `target_schema_databag` and passthrough `SCHEMA` values
-// from `databag`.
+// Supports uniform struct slices (entities, lists, and dicts) and `OBJECT`
+// slices (both uniform and heterogeneous) cast to a non-implicit,
+// non-`NoFollow` struct `target_schema`, extracting the target schema graph
+// from `target_schema_databag` and passthrough `SCHEMA` values from `databag`.
 //
-// `NoFollow` schemas (in source or target), `OBJECT` targets, and `OBJECT`
-// sources cast to struct targets are rejected. ObjectIds are preserved.
+// `NoFollow` schemas (in source or target) and `OBJECT` targets are rejected.
+// ObjectIds are preserved.
 class DeepCastOp {
  public:
   // Checks whether `from_schema` is statically allowed to be cast to

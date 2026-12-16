@@ -24,6 +24,7 @@
 
 #include "absl/algorithm/container.h"
 #include "absl/base/nullability.h"
+#include "absl/base/optimization.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
@@ -142,8 +143,9 @@ class DeepCastProcessor {
  private:
   struct QueuedSlice {
     DataSliceImpl src_slice;  // dense unique ObjectIds (or empty)
-    DataItem src_schema;      // non-NoFollow struct ObjectId
-    DataItem target_schema;   // non-NoFollow struct ObjectId
+    DataItem src_schema;      // non-NoFollow struct ObjectId or kObject
+    DataSliceImpl src_object_schemas;  // set when src_schema == kObject
+    DataItem target_schema;            // non-NoFollow struct ObjectId
   };
 
   DataSliceImpl CompactObjectIds(const DataSliceImpl& objects) {
@@ -190,15 +192,11 @@ class DeepCastProcessor {
       return absl::InvalidArgumentError(
           "casting to OBJECT schema is not supported");
     }
-    if (src_schema == schema::kObject && target_schema.is_struct_schema()) {
-      return absl::InvalidArgumentError(
-          "casting from OBJECT to struct schema is not supported");
-    }
-    // Struct targets only accept struct (or NONE for empty/missing) sources,
-    // regardless of `are_schemas_compatible_` (e.g. ITEMID -> struct is
-    // invalid).
+    // Struct targets only accept struct, OBJECT, or NONE (for empty/missing)
+    // sources, regardless of `are_schemas_compatible_` (e.g. ITEMID -> struct
+    // is invalid).
     if (target_schema.is_struct_schema() && !src_schema.is_struct_schema() &&
-        src_schema != schema::kNone) {
+        src_schema != schema::kObject && src_schema != schema::kNone) {
       return absl::InvalidArgumentError(absl::StrFormat(
           "cannot cast schema %v to %v", src_schema, target_schema));
     }
@@ -283,7 +281,7 @@ class DeepCastProcessor {
       }
       RETURN_IF_ERROR(RejectSchemaObjects(values, target_schema));
       RETURN_IF_ERROR(
-          EnqueueEntities(CompactObjectIds(values), src_schema, target_schema));
+          EnqueueObjects(CompactObjectIds(values), src_schema, target_schema));
       return values;
     }
     return CastLeafValues(values, src_schema, target_schema);
@@ -305,11 +303,12 @@ class DeepCastProcessor {
     return new_databag_.SetAttr(masked_objs, attr_name, values);
   }
 
+  template <typename SrcSchemasT>
   absl::StatusOr<DataSliceImpl> DeduplicateAndTrack(
-      const DataSliceImpl& src_objs, const DataItem& src_schema,
+      const DataSliceImpl& src_objs, const SrcSchemasT& src_schemas,
       const DataItem& target_schema) {
     RETURN_IF_ERROR(
-        src_schema_tracker_.SetSchemaCheckNoConflicts(src_objs, src_schema));
+        src_schema_tracker_.SetSchemaCheckNoConflicts(src_objs, src_schemas));
     if (absl::Status status = target_schema_tracker_.SetSchemaCheckNoConflicts(
             src_objs, target_schema);
         !status.ok()) {
@@ -346,6 +345,62 @@ class DeepCastProcessor {
     return absl::OkStatus();
   }
 
+  absl::Status EnqueueBigAllocObjects(const DataSliceImpl& group_objs,
+                                      DataSliceImpl group_schemas,
+                                      const DataItem& target_schema) {
+    absl::Status status = absl::OkStatus();
+    group_schemas.values<ObjectId>().ForEachPresent(
+        [&](int64_t /*idx*/, ObjectId src_schema_id) {
+          if (status.ok()) {
+            status =
+                CheckSchemasCompatible(DataItem(src_schema_id), target_schema);
+          }
+        });
+    RETURN_IF_ERROR(std::move(status));
+    ASSIGN_OR_RETURN(
+        DataSliceImpl new_objs,
+        DeduplicateAndTrack(group_objs, group_schemas, target_schema));
+    if (new_objs.present_count() == 0) {
+      return absl::OkStatus();
+    }
+    // When all objects are newly visited,
+    // `InternalSetUnitAttrAndReturnMissingObjects` returns `group_objs` in its
+    // original order, so `group_schemas` remains aligned without a `GetSchemas`
+    // lookup.
+    DataSliceImpl new_schemas = std::move(group_schemas);
+    if (new_objs.size() != group_objs.size()) {
+      ASSIGN_OR_RETURN(new_schemas, src_schema_tracker_.GetSchemas(new_objs));
+    }
+    queue_.push_back(QueuedSlice{.src_slice = std::move(new_objs),
+                                 .src_schema = DataItem(schema::kObject),
+                                 .src_object_schemas = std::move(new_schemas),
+                                 .target_schema = target_schema});
+    return absl::OkStatus();
+  }
+
+  absl::Status EnqueueObjects(DataSliceImpl dense_src,
+                              const DataItem& src_schema,
+                              const DataItem& target_schema) {
+    if (src_schema.is_struct_schema()) {
+      return EnqueueEntities(dense_src, src_schema, target_schema);
+    }
+    DCHECK_EQ(src_schema, schema::kObject);
+    return helper_.ForEachObjectGroup(
+        std::move(dense_src),
+        [&](DeepCastHelper::ObjectGroup group) -> absl::Status {
+          switch (group.kind) {
+            case DeepCastHelper::ObjectGroup::Kind::kUniform:
+              RETURN_IF_ERROR(
+                  CheckSchemasCompatible(group.schema, target_schema));
+              return EnqueueEntities(group.objects, group.schema,
+                                     target_schema);
+            case DeepCastHelper::ObjectGroup::Kind::kBigAlloc:
+              return EnqueueBigAllocObjects(
+                  group.objects, std::move(group.schemas), target_schema);
+          }
+          ABSL_UNREACHABLE();
+        });
+  }
   absl::Status HandleChildTransition(
       const DeepCastHelper::ChildTransition& transition) {
     if (const auto* t =
@@ -394,8 +449,13 @@ class DeepCastProcessor {
       auto on_child = [&](const DeepCastHelper::ChildTransition& transition) {
         return HandleChildTransition(transition);
       };
-      RETURN_IF_ERROR(helper_.ForEachChildOfEntities(
-          q.src_slice, q.src_schema, q.target_schema, on_child));
+      if (q.src_schema == schema::kObject) {
+        RETURN_IF_ERROR(helper_.ForEachChildOfObjects(
+            q.src_slice, q.src_object_schemas, q.target_schema, on_child));
+      } else {
+        RETURN_IF_ERROR(helper_.ForEachChildOfEntities(
+            q.src_slice, q.src_schema, q.target_schema, on_child));
+      }
     }
     return absl::OkStatus();
   }

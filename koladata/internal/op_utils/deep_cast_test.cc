@@ -23,6 +23,7 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/status/status.h"
+#include "arolla/util/status_macros_backport.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
@@ -71,6 +72,16 @@ bool TestCompatible(const DataItem& from, const DataItem& to) {
 
 DataSliceImpl Slice(std::initializer_list<DataItem> items) {
   return DataSliceImpl::Create(absl::Span<const DataItem>(items));
+}
+
+absl::StatusOr<std::pair<DataSliceImpl, DataSliceImpl>>
+AllocateObjectsWithImplicitSchemas(DataBagImpl& db, int64_t size) {
+  DataSliceImpl objs = DataSliceImpl::AllocateEmptyObjects(size);
+  ASSIGN_OR_RETURN(DataSliceImpl implicit_schemas,
+                   CreateUuidWithMainObject<ObjectId::kUuidImplicitSchemaFlag>(
+                       objs, schema::kImplicitSchemaSeed));
+  RETURN_IF_ERROR(db.SetAttr(objs, schema::kSchemaAttr, implicit_schemas));
+  return std::make_pair(std::move(objs), std::move(implicit_schemas));
 }
 
 template <typename T>
@@ -236,7 +247,7 @@ TEST_P(DeepCastTest, SameSchemaIdAcrossSeparateBags) {
               IsOkAndHolds(DataItem(schema::kFloat32)));
 }
 
-TEST_P(DeepCastTest, SparseStructSlicePreservesMissing) {
+TEST_P(DeepCastTest, SparseStructAndObjectSlicePreservesMissing) {
   DataBagImplPtr db = DataBagImpl::CreateEmptyDatabag();
   DataItem src_s = AllocateSchema();
   DataItem target_s = AllocateSchema();
@@ -245,13 +256,79 @@ TEST_P(DeepCastTest, SparseStructSlicePreservesMissing) {
   DataSliceImpl objs = AllocateEmptyObjects(2);
   SetDataTriples(
       *db, {{objs[0], {{"x", DataItem(1)}}}, {objs[1], {{"x", DataItem(2)}}}});
+  ASSERT_OK(
+      db->SetAttr(objs, schema::kSchemaAttr, DataSliceImpl::Create(2, src_s)));
   DataSliceImpl sparse = Slice({objs[0], DataItem(), objs[1]});
 
-  ASSERT_OK_AND_ASSIGN(auto res, Cast(sparse, src_s, db, target_s));
-  EXPECT_THAT(res.values, IsEquivalentTo(sparse));
+  for (const DataItem& root_src_schema : {src_s, DataItem(schema::kObject)}) {
+    SCOPED_TRACE(root_src_schema);
+    ASSERT_OK_AND_ASSIGN(auto res, Cast(sparse, root_src_schema, db, target_s));
+    EXPECT_THAT(res.values, IsEquivalentTo(sparse));
+    EXPECT_THAT(
+        res.db->GetAttr(res.values, "x"),
+        IsOkAndHolds(ElementsAre(DataItem(1.0), DataItem(), DataItem(2.0))));
+    EXPECT_THAT(res.db->GetAttr(res.values, schema::kSchemaAttr),
+                IsOkAndHolds(ElementsAre(DataItem(), DataItem(), DataItem())));
+  }
+}
+
+TEST_P(DeepCastDbTest, BigAllocImplicitSchemaObjectsDeduplicationAndReslicing) {
+  DataBagImplPtr db = DataBagImpl::CreateEmptyDatabag();
+  ASSERT_OK_AND_ASSIGN((auto [objs, implicit_schemas]),
+                       AllocateObjectsWithImplicitSchemas(*db, 4));
+  SetSchemaTriples(*db,
+                   {{implicit_schemas[0], {{"x", DataItem(schema::kInt32)}}},
+                    {implicit_schemas[1], {{"x", DataItem(schema::kFloat32)}}},
+                    {implicit_schemas[2], {{"x", DataItem(schema::kFloat32)}}},
+                    {implicit_schemas[3], {{"x", DataItem(schema::kInt32)}}}});
+  SetDataTriples(*db, {{objs[0], {{"x", DataItem(1)}}},
+                       {objs[1], {{"x", DataItem(2.5f)}}},
+                       {objs[2], {{"x", DataItem(3.5f)}}},
+                       {objs[3], {{"x", DataItem(4)}}}});
+
+  ASSERT_OK_AND_ASSIGN(DataItem src_list_s,
+                       db->CreateListSchema(DataItem(schema::kObject)));
+  DataItem target_item_s = AllocateSchema();
+  SetSchemaTriples(*db, {{target_item_s, {{"x", DataItem(schema::kFloat64)}}}});
+  ASSERT_OK_AND_ASSIGN(DataItem target_list_s,
+                       db->CreateListSchema(target_item_s));
+  DataItem src_node_s = AllocateSchema();
+  DataItem target_node_s = AllocateSchema();
+  SetSchemaTriples(
+      *db,
+      {{src_node_s, {{"items", src_list_s}, {"next", src_node_s}}},
+       {target_node_s, {{"items", target_list_s}, {"next", target_node_s}}}});
+
+  // Use a 3-node chain so BFS visits in deterministic order:
+  // depth 1: {1, 0} -> all new, non-ascending order (exercises fast path);
+  // depth 2: {0, 1, 2, 3} -> partial overlap (reslices via GetSchemas);
+  // depth 3: {0, 1} -> all duplicate (early return).
+  DataSliceImpl lists =
+      Slice({DataItem(AllocateSingleList()), DataItem(AllocateSingleList()),
+             DataItem(AllocateSingleList())});
+  ASSERT_OK(db->ExtendList(lists[0], Slice({objs[1], objs[0]})));
+  ASSERT_OK(db->ExtendList(lists[1], objs));
+  ASSERT_OK(db->ExtendList(lists[2], Slice({objs[0], objs[1]})));
+
+  DataSliceImpl nodes = DataSliceImpl::AllocateEmptyObjects(3);
+  SetDataTriples(*db, {{nodes[0], {{"items", lists[0]}, {"next", nodes[1]}}},
+                       {nodes[1], {{"items", lists[1]}, {"next", nodes[2]}}},
+                       {nodes[2], {{"items", lists[2]}}}});
+
+  ASSERT_OK_AND_ASSIGN(auto res, Cast(nodes[0], src_node_s, db, target_node_s));
+  EXPECT_EQ(res.values, nodes[0]);
+  EXPECT_THAT(res.db->GetAttr(objs, "x"),
+              IsOkAndHolds(ElementsAre(DataItem(1.0), DataItem(2.5),
+                                       DataItem(3.5), DataItem(4.0))));
+
+  // Duplicate ObjectIds within a single big-alloc slice trigger GetSchemas
+  // reslicing on first visit.
+  ASSERT_OK_AND_ASSIGN(auto dup_res,
+                       Cast(Slice({objs[2], objs[0], objs[2]}),
+                            DataItem(schema::kObject), db, target_item_s));
   EXPECT_THAT(
-      res.db->GetAttr(res.values, "x"),
-      IsOkAndHolds(ElementsAre(DataItem(1.0), DataItem(), DataItem(2.0))));
+      dup_res.db->GetAttr(dup_res.values, "x"),
+      IsOkAndHolds(ElementsAre(DataItem(3.5), DataItem(1.0), DataItem(3.5))));
 }
 
 TEST_P(DeepCastDbTest, DisallowedRemovingOrAddingAttrsFailsDeterministically) {
@@ -325,6 +402,25 @@ TEST_P(DeepCastDbTest, ListsAndDictsAndCycles) {
   // list items (1) = 6 checks. Revisit of `node` via `self` must not re-queue
   // `(src_node_s, target_node_s)` for redundant schema traversal.
   EXPECT_EQ(compat_calls, 6);
+
+  // OBJECT slices holding lists and dicts cast to container schemas, and
+  // container/entity kind mismatch is rejected.
+  ASSERT_OK(db->SetAttr(lst, schema::kSchemaAttr, src_list_s));
+  ASSERT_OK(db->SetAttr(dct, schema::kSchemaAttr, src_dict_s));
+  ASSERT_OK_AND_ASSIGN(auto list_res,
+                       Cast(lst, DataItem(schema::kObject), db, target_list_s));
+  EXPECT_THAT(
+      list_res.db->ExplodeList(list_res.values, DataBagImpl::ListRange()),
+      IsOkAndHolds(ElementsAre(DataItem(1.0), DataItem(2.0))));
+  ASSERT_OK_AND_ASSIGN(auto dict_res,
+                       Cast(dct, DataItem(schema::kObject), db, target_dict_s));
+  EXPECT_THAT(dict_res.db->GetFromDict(dict_res.values, DataItem(int64_t{7})),
+              IsOkAndHolds(lst));
+  EXPECT_THAT(dict_res.db->ExplodeList(lst, DataBagImpl::ListRange()),
+              IsOkAndHolds(ElementsAre(DataItem(1.0), DataItem(2.0))));
+  EXPECT_THAT(Cast(lst, DataItem(schema::kObject), db, target_node_s),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("cannot cast list schema")));
 }
 
 TEST_P(DeepCastDbTest, ListEdgeCasesUnsetEmptyMixedAndDuplicates) {
@@ -454,7 +550,159 @@ TEST_P(DeepCastDbTest, ConflictingSourceSchemasOnSharedEntityRaises) {
                        {root, {{"a", shared}, {"b", shared}}}});
 
   EXPECT_THAT(Cast(root, src_root, db, target_root),
-              StatusIs(absl::StatusCode::kInvalidArgument));
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("multiple schemas found")));
+
+  // Also detects conflicting source schema when one path is a uniform OBJECT.
+  DataItem src_obj_root = AllocateSchema();
+  SetSchemaTriples(
+      *db, {{src_obj_root, {{"a", src_s1}, {"b", DataItem(schema::kObject)}}}});
+  ASSERT_OK(db->SetAttr(shared, schema::kSchemaAttr, src_s2));
+  EXPECT_THAT(Cast(root, src_obj_root, db, target_root),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("multiple schemas found")));
+
+  // Also detects conflicting source schema through the kBigAlloc OBJECT path.
+  ASSERT_OK_AND_ASSIGN((auto [big_objs, big_schemas]),
+                       AllocateObjectsWithImplicitSchemas(*db, 4));
+  ASSERT_OK(db->SetSchemaAttr(big_schemas, "x", DataItem(schema::kInt32)));
+  ASSERT_OK(db->SetAttr(big_objs, "x", CreateSlice<int32_t>({1, 2, 3, 4})));
+  ASSERT_OK_AND_ASSIGN(DataItem obj_list_s,
+                       db->CreateListSchema(DataItem(schema::kObject)));
+  ASSERT_OK_AND_ASSIGN(DataItem target_list_s,
+                       db->CreateListSchema(target_inner));
+  DataItem big_src_root = AllocateSchema();
+  DataItem big_target_root = AllocateSchema();
+  SetSchemaTriples(
+      *db,
+      {{big_src_root, {{"lst", obj_list_s}, {"direct", src_s1}}},
+       {big_target_root, {{"lst", target_list_s}, {"direct", target_inner}}}});
+  DataItem lst(AllocateSingleList());
+  ASSERT_OK(db->ExtendList(lst, big_objs));
+  DataItem big_root(AllocateSingleObject());
+  SetDataTriples(*db, {{big_root, {{"lst", lst}, {"direct", big_objs[1]}}}});
+  EXPECT_THAT(Cast(big_root, big_src_root, db, big_target_root),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("multiple schemas found")));
+}
+
+TEST_P(DeepCastDbTest, BigAllocHeterogeneousImplicitSchemas) {
+  DataBagImplPtr db = DataBagImpl::CreateEmptyDatabag();
+  ASSERT_OK_AND_ASSIGN((auto [objs, implicit_schemas]),
+                       AllocateObjectsWithImplicitSchemas(*db, 4));
+  // implicit_schemas[2] intentionally lacks "a".
+  SetSchemaTriples(
+      *db,
+      {{implicit_schemas[0],
+        {{"a", DataItem(schema::kInt32)}, {"drop", DataItem(schema::kInt32)}}},
+       {implicit_schemas[1], {{"a", DataItem(schema::kString)}}},
+       {implicit_schemas[3], {{"a", DataItem(schema::kInt32)}}}});
+  SetDataTriples(*db, {{objs[0], {{"a", DataItem(10)}, {"drop", DataItem(99)}}},
+                       {objs[1], {{"a", DataItem(arolla::Text("hi"))}}},
+                       {objs[3], {{"a", DataItem(7)}}}});
+
+  DataItem target_str_s = AllocateSchema();
+  SetSchemaTriples(*db, {{target_str_s, {{"a", DataItem(schema::kString)}}}});
+
+  // Extra attribute on object 0 fails when allow_removing_attrs=false.
+  EXPECT_THAT(Cast(objs, DataItem(schema::kObject), db, target_str_s,
+                   {.allow_removing_attrs = false, .allow_new_attrs = true}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("attribute 'drop' is missing in target")));
+
+  // Missing attribute on object 2 fails when allow_new_attrs=false.
+  EXPECT_THAT(Cast(objs, DataItem(schema::kObject), db, target_str_s,
+                   {.allow_removing_attrs = true, .allow_new_attrs = false}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("missing in some source schemas")));
+
+  // Succeeds when both allow_removing_attrs and allow_new_attrs are true.
+  ASSERT_OK_AND_ASSIGN(
+      auto res, Cast(objs, DataItem(schema::kObject), db, target_str_s,
+                     {.allow_removing_attrs = true, .allow_new_attrs = true}));
+  EXPECT_THAT(res.db->GetAttr(res.values, "a"),
+              IsOkAndHolds(ElementsAre(DataItem(arolla::Text("10")),
+                                       DataItem(arolla::Text("hi")), DataItem(),
+                                       DataItem(arolla::Text("7")))));
+  EXPECT_THAT(res.db->GetAttr(res.values, "drop"),
+              IsOkAndHolds(
+                  ElementsAre(DataItem(), DataItem(), DataItem(), DataItem())));
+  EXPECT_THAT(res.db->GetAttr(res.values, schema::kSchemaAttr),
+              IsOkAndHolds(
+                  ElementsAre(DataItem(), DataItem(), DataItem(), DataItem())));
+
+  // Per-object schema rejected by AreSchemasCompatible fails.
+  DataItem forbidden = implicit_schemas[2];
+  auto reject_one = [&](const DataItem& from, const DataItem& to) {
+    return !(from == forbidden && to == target_str_s) &&
+           TestCompatible(from, to);
+  };
+  EXPECT_THAT(
+      Cast(objs, DataItem(schema::kObject), db, target_str_s,
+           {.allow_removing_attrs = true, .allow_new_attrs = true}, reject_one),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("cannot cast schema")));
+
+  // Incompatible per-object schema (MASK -> STRING) fails statically even if
+  // that object's value is missing.
+  ASSERT_OK(
+      db->SetSchemaAttr(implicit_schemas[2], "a", DataItem(schema::kMask)));
+  EXPECT_THAT(Cast(objs, DataItem(schema::kObject), db, target_str_s,
+                   {.allow_removing_attrs = true}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("cannot cast schema MASK to STRING")));
+}
+
+TEST_P(DeepCastDbTest, ObjectSliceNestedBigAllocAndMixedGroups) {
+  DataBagImplPtr db = DataBagImpl::CreateEmptyDatabag();
+
+  // Nested OBJECT attribute on kBigAlloc entities (re-entrant
+  // ForEachObjectGroup from ForEachChildOfObjects) + mixed kUniform and
+  // kBigAlloc groups in one OBJECT slice.
+  ASSERT_OK_AND_ASSIGN((auto [inner_objs, inner_schemas]),
+                       AllocateObjectsWithImplicitSchemas(*db, 4));
+  SetSchemaTriples(*db,
+                   {{inner_schemas[0], {{"v", DataItem(schema::kInt32)}}},
+                    {inner_schemas[1], {{"v", DataItem(schema::kFloat32)}}},
+                    {inner_schemas[2], {{"v", DataItem(schema::kInt32)}}},
+                    {inner_schemas[3], {{"v", DataItem(schema::kFloat32)}}}});
+  SetDataTriples(*db, {{inner_objs[0], {{"v", DataItem(1)}}},
+                       {inner_objs[1], {{"v", DataItem(2.5f)}}},
+                       {inner_objs[2], {{"v", DataItem(3)}}},
+                       {inner_objs[3], {{"v", DataItem(4.5f)}}}});
+
+  ASSERT_OK_AND_ASSIGN((auto [outer_objs, outer_schemas]),
+                       AllocateObjectsWithImplicitSchemas(*db, 4));
+  ASSERT_OK(
+      db->SetSchemaAttr(outer_schemas, "child", DataItem(schema::kObject)));
+  ASSERT_OK(db->SetAttr(outer_objs, "child", inner_objs));
+
+  DataItem uniform_child_s = AllocateSchema();
+  DataItem uniform_outer_s = AllocateSchema();
+  SetSchemaTriples(*db, {{uniform_child_s, {{"v", DataItem(schema::kInt32)}}},
+                         {uniform_outer_s, {{"child", uniform_child_s}}}});
+  DataItem u_child(AllocateSingleObject());
+  DataItem u_outer(AllocateSingleObject());
+  SetDataTriples(
+      *db, {{u_child, {{"v", DataItem(9)}}},
+            {u_outer,
+             {{schema::kSchemaAttr, uniform_outer_s}, {"child", u_child}}}});
+
+  DataItem target_child_s = AllocateSchema();
+  DataItem target_outer_s = AllocateSchema();
+  SetSchemaTriples(*db, {{target_child_s, {{"v", DataItem(schema::kFloat64)}}},
+                         {target_outer_s, {{"child", target_child_s}}}});
+
+  DataSliceImpl mixed = Slice(
+      {outer_objs[0], u_outer, outer_objs[1], outer_objs[2], outer_objs[3]});
+  ASSERT_OK_AND_ASSIGN(auto mixed_res, Cast(mixed, DataItem(schema::kObject),
+                                            db, target_outer_s));
+  ASSERT_OK_AND_ASSIGN(DataSliceImpl res_children,
+                       mixed_res.db->GetAttr(mixed_res.values, "child"));
+  EXPECT_THAT(
+      mixed_res.db->GetAttr(res_children, "v"),
+      IsOkAndHolds(ElementsAre(DataItem(1.0), DataItem(9.0), DataItem(2.5),
+                               DataItem(3.0), DataItem(4.5))));
 }
 
 TEST_P(DeepCastDbTest, BigAllocPrefixAndPartialOverlap) {
@@ -554,6 +802,17 @@ TEST_P(DeepCastDbTest, CustomCastingCallbacksAndModes) {
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("cannot cast schema FLOAT32 to INT32")));
 
+  // 1b. Callback rejecting a specific struct schema is honored when reached
+  // through a uniform OBJECT slice.
+  ASSERT_OK(db->SetAttr(e_float, schema::kSchemaAttr, float_s));
+  auto reject_float_s = [&](const DataItem& from, const DataItem& to) {
+    return from != float_s && TestCompatible(from, to);
+  };
+  EXPECT_THAT(
+      Cast(e_float, DataItem(schema::kObject), db, int_s, {}, reject_float_s),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("cannot cast schema")));
+
   // 2. Custom cast_data_cb receives (values, src_schema, target_schema),
   // rejects float -> int even for values inside OBJECT, and preserves
   // non-InvalidArgument status codes verbatim.
@@ -587,6 +846,13 @@ TEST_P(DeepCastDbTest, CustomCastingCallbacksAndModes) {
   ASSERT_OK_AND_ASSIGN(auto cb_res, Cast(e_float, float_s, db, int_s, {},
                                          always_compatible, strict_leaf_cb));
   EXPECT_EQ(cb_res.values, e_float);
+  EXPECT_EQ(cb_calls, 1);
+  // Non-ObjectId value under OBJECT -> struct fails directly without calling
+  // cast_data_cb.
+  EXPECT_THAT(Cast(DataItem(42), DataItem(schema::kObject), db, int_s, {},
+                   TestCompatible, strict_leaf_cb),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("cannot cast values [42] to schema")));
   EXPECT_EQ(cb_calls, 1);
 
   // 4. Permissive AreSchemasCompatible cannot bypass struct-source check (e.g.
@@ -732,6 +998,13 @@ TEST_P(DeepCastDbTest, NoFollowSchemasAreRejected) {
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("NoFollow schema")));
 
+  // NoFollow schema embedded inside OBJECT slice.
+  DataItem nf_obj(AllocateSingleObject());
+  ASSERT_OK(db->SetAttr(nf_obj, schema::kSchemaAttr, nf_ent_s));
+  EXPECT_THAT(Cast(nf_obj, DataItem(schema::kObject), db, ent_s2),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("NoFollow schema")));
+
   // Nested NoFollow schema in target entity attribute.
   DataItem src_outer = AllocateSchema();
   DataItem target_outer = AllocateSchema();
@@ -779,12 +1052,6 @@ TEST_P(DeepCastDbTest, ValidationAndErrorBranches) {
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("casting to OBJECT schema is not supported")));
 
-  // OBJECT -> struct not yet supported.
-  EXPECT_THAT(
-      Cast(obj, DataItem(schema::kObject), db, ent_s2),
-      StatusIs(absl::StatusCode::kInvalidArgument,
-               HasSubstr("casting from OBJECT to struct schema is not")));
-
   // Implicit target schema.
   ASSERT_OK_AND_ASSIGN(
       DataItem implicit_s,
@@ -799,14 +1066,25 @@ TEST_P(DeepCastDbTest, ValidationAndErrorBranches) {
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("requires a non-null DataBag")));
 
-  // Empty NONE slice succeeds and still extracts target schema.
+  // Empty NONE and OBJECT slices succeed and still extract target schema.
   DataBagImplPtr empty_src_db = DataBagImpl::CreateEmptyDatabag();
-  ASSERT_OK_AND_ASSIGN(
-      auto empty_none_res,
-      Cast(DataItem(), DataItem(schema::kNone), empty_src_db, ent_s2, db));
-  EXPECT_EQ(empty_none_res.values, DataItem());
-  EXPECT_THAT(empty_none_res.db->GetSchemaAttr(ent_s2, "x"),
-              IsOkAndHolds(DataItem(schema::kFloat64)));
+  for (const DataItem& empty_src_schema :
+       {DataItem(schema::kNone), DataItem(schema::kObject)}) {
+    SCOPED_TRACE(empty_src_schema);
+    ASSERT_OK_AND_ASSIGN(auto empty_res, Cast(DataItem(), empty_src_schema,
+                                              empty_src_db, ent_s2, db));
+    EXPECT_EQ(empty_res.values, DataItem());
+    EXPECT_THAT(empty_res.db->GetSchemaAttr(ent_s2, "x"),
+                IsOkAndHolds(DataItem(schema::kFloat64)));
+  }
+
+  // OBJECT with non-ObjectId in __schema__ attribute.
+  DataItem bad_obj(AllocateSingleObject());
+  ASSERT_OK(
+      db->SetAttr(bad_obj, schema::kSchemaAttr, DataItem(schema::kInt32)));
+  EXPECT_THAT(Cast(bad_obj, DataItem(schema::kObject), db, ent_s2),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("unsupported schema found during traversal")));
 
   // Non-missing values under NONE schema rejected.
   EXPECT_THAT(Cast(obj, DataItem(schema::kNone), db, ent_s2),
@@ -819,10 +1097,13 @@ TEST_P(DeepCastDbTest, ValidationAndErrorBranches) {
                        HasSubstr("cannot cast values [42] to schema")));
 
   // Schema ObjectIds (small-alloc and big-alloc) rejected by
-  // RejectSchemaObjects.
-  EXPECT_THAT(Cast(ent_s, ent_s, db, ent_s2),
-              StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("cannot cast schema value")));
+  // RejectSchemaObjects (for both struct and OBJECT sources).
+  for (const DataItem& src_schema : {ent_s, DataItem(schema::kObject)}) {
+    SCOPED_TRACE(src_schema);
+    EXPECT_THAT(Cast(ent_s, src_schema, db, ent_s2),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("cannot cast schema value")));
+  }
   AllocationId big_schema_alloc = AllocateExplicitSchemas(4);
   EXPECT_THAT(Cast(Slice({DataItem(big_schema_alloc.ObjectByOffset(0)),
                           DataItem(big_schema_alloc.ObjectByOffset(1))}),
