@@ -20,12 +20,23 @@ from typing import Collection, IO, Iterator, Mapping
 
 @dataclasses.dataclass(frozen=True)
 class StatResult:
-  """Metadata for a file or directory."""
+  """Metadata for a file or directory.
+
+  Attributes:
+    is_dir: True if the path exists and is a directory.
+    mtime_ns: Modification time in nanoseconds, or 0 on error.
+    size: File size in bytes, or 0 on error.
+    error: Error message if the path could not be inspected, or None on success.
+    not_found: True only when inspection failed because the path does not exist.
+      False when the path exists or when another error occurred (such as a
+      permission or RPC error).
+  """
 
   is_dir: bool = False
   mtime_ns: int = 0
   size: int = 0
   error: str | None = None
+  not_found: bool = False
 
 
 class FileSystemInterface:

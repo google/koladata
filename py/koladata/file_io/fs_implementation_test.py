@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import builtins
+import contextlib
 import errno
 import io
 import os
@@ -205,13 +206,16 @@ class FsImplementationTest(parameterized.TestCase):
     bulk_stats = fs.bulk_stat([f1, sub_dir, missing])
     self.assertCountEqual(bulk_stats.keys(), [f1, sub_dir, missing])
     self.assertIsNone(bulk_stats[f1].error)
+    self.assertFalse(bulk_stats[f1].not_found)
     self.assertFalse(bulk_stats[f1].is_dir)
     self.assertGreater(bulk_stats[f1].mtime_ns, 0)
     self.assertEqual(bulk_stats[f1].size, 5)
     self.assertIsNone(bulk_stats[sub_dir].error)
+    self.assertFalse(bulk_stats[sub_dir].not_found)
     self.assertTrue(bulk_stats[sub_dir].is_dir)
     self.assertIsInstance(bulk_stats[missing].error, str)
     self.assertNotEmpty(bulk_stats[missing].error)
+    self.assertTrue(bulk_stats[missing].not_found)
     self.assertFalse(bulk_stats[missing].is_dir)
     self.assertEqual(bulk_stats[missing].mtime_ns, 0)
     self.assertEqual(bulk_stats[missing].size, 0)
@@ -377,6 +381,47 @@ class FsImplementationTest(parameterized.TestCase):
       self.assertIn(expected_cleanup_msg, errors[filepath])
     else:
       self.assertNotIn('cleanup failed', errors[filepath])
+
+  @parameterized.named_parameters(
+      ('FileSystemInteraction', fs_implementation.FileSystemInteraction()),
+  )
+  def test_bulk_stat_not_found_vs_other_errors(
+      self, fs: fs_interface.FileSystemInterface
+  ):
+    test_dir = self.create_tempdir().full_path
+    existing = os.path.join(test_dir, 'existing.txt')
+    missing = os.path.join(test_dir, 'missing.txt')
+    under_file = os.path.join(existing, 'child.txt')
+    denied = os.path.join(test_dir, 'denied.txt')
+    with open(existing, 'wb') as f:
+      f.write(b'ok')
+
+    with contextlib.ExitStack() as stack:
+      if isinstance(fs, fs_implementation.FileSystemInteraction):
+        real_stat = os.stat
+
+        def fake_stat(path, *args, **kwargs):
+          if path == denied:
+            raise PermissionError(errno.EACCES, 'Permission denied', path)
+          return real_stat(path, *args, **kwargs)
+
+        stack.enter_context(
+            mock.patch.object(os, 'stat', side_effect=fake_stat, autospec=True)
+        )
+      stats = fs.bulk_stat([existing, missing, under_file, denied])
+
+    self.assertIsNone(stats[existing].error)
+    self.assertFalse(stats[existing].not_found)
+    self.assertEqual(stats[existing].size, 2)
+
+    self.assertNotEmpty(stats[missing].error)
+    self.assertTrue(stats[missing].not_found)
+
+    self.assertNotEmpty(stats[under_file].error)
+    self.assertTrue(stats[under_file].not_found)
+
+    self.assertNotEmpty(stats[denied].error)
+    self.assertFalse(stats[denied].not_found)
 
 
 if __name__ == '__main__':

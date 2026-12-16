@@ -115,7 +115,10 @@ class FileSystemInteraction(fs_interface.FileSystemInterface):
             size=st.st_size,
         )
       except OSError as e:
-        res[p] = fs_interface.StatResult(error=str(e))
+        res[p] = fs_interface.StatResult(
+            error=str(e),
+            not_found=isinstance(e, (FileNotFoundError, NotADirectoryError)),
+        )
     return res
 
   def walk(self, top: str) -> Iterator[tuple[str, list[str], list[str]]]:
