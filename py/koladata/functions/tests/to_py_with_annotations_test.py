@@ -260,6 +260,22 @@ class ToPyWithAnnotationsTest(absltest.TestCase):
     ):
       _ = py_conversions.to_py(node, output_class=NodeWithOrderedDict)
 
+  def test_output_class_with_recursive_any_field(self):
+    @dataclasses.dataclass
+    class Wrapper:
+      x: Any
+
+    inner = fns.new(items=fns.list(), mapping=fns.dict()).fork_bag()
+    inner.itself = inner
+    inner.items.append(inner.items)
+    inner.mapping['self'] = inner.mapping
+
+    res = py_conversions.to_py(fns.new(x=inner), output_class=Wrapper)
+    self.assertIsInstance(res, Wrapper)
+    self.assertIs(res.x.itself, res.x)
+    self.assertIs(res.x.items[0], res.x.items)
+    self.assertIs(res.x.mapping['self'], res.x.mapping)
+
   def test_output_class_entity_to_dict_subclass(self):
     init_args = []
     k_t = TypeVar('k_t')
