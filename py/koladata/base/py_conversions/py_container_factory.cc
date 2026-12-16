@@ -17,10 +17,12 @@
 #include <Python.h>
 
 #include <cstddef>
+#include <memory>
 #include <utility>
 
 #include "absl/base/no_destructor.h"
 #include "absl/base/nullability.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/status/status.h"
 #include "arolla/util/status_macros_backport.h"
 #include "absl/status/statusor.h"
@@ -38,6 +40,45 @@ using ::arolla::python::TypeError;
 
 constexpr absl::string_view kInvalidSlotError =
     "slot passed to Build must be the result of Preallocate()";
+
+// Returns true if `cls` is a type whose `__new__` can be called without
+// arguments, and whose instances are fully initialized by `__init__`.
+bool SupportsTwoPhaseConstruction(PyObject* absl_nonnull cls) {
+  if (!PyType_Check(cls)) {
+    return false;
+  }
+  auto* type = reinterpret_cast<PyTypeObject*>(cls);
+  // A custom metaclass `__call__` (e.g. a singleton/caching metaclass or one
+  // that transforms kwargs / returns a different object) would be bypassed by
+  // calling `tp_new` and `__init__` directly.
+  if (Py_TYPE(type)->tp_call != PyType_Type.tp_call) {
+    return false;
+  }
+  // `tp_new` is inherited from the base class unless the class (or one of its
+  // bases) defines its own `__new__`. So if it is the same as for `object` or
+  // `dict`, `__new__` is known to accept no arguments and to return an empty
+  // mutable instance, which `__init__` can populate later. Any other `__new__`
+  // (e.g. of `tuple`, or a user-defined one) may require arguments or
+  // initialize the instance itself.
+  return type->tp_new == PyBaseObject_Type.tp_new ||
+         type->tp_new == PyDict_Type.tp_new;
+}
+
+absl::StatusOr<PyObjectPtr> MakeKwnames(
+    absl::Span<PyObject* absl_nonnull const> keys) {
+  PyObjectPtr kwnames = PyObjectPtr::Own(PyTuple_New(keys.size()));
+  if (kwnames == nullptr) {
+    return arolla::python::StatusWithRawPyErr(absl::StatusCode::kInternal,
+                                              "could not create a new tuple");
+  }
+  for (size_t i = 0; i < keys.size(); ++i) {
+    if (!PyUnicode_Check(keys[i])) {
+      return TypeError("keys must be strings when passed as keyword arguments");
+    }
+    PyTuple_SET_ITEM(kwnames.get(), i, Py_NewRef(keys[i]));
+  }
+  return kwnames;
+}
 
 absl::Status PopulateDict(PyObject* absl_nonnull dict,
                           absl::Span<PyObject* absl_nonnull const> keys,
@@ -98,6 +139,12 @@ absl::StatusOr<PyObjectPtr> DecayGenericAlias(
   }
   return res == 1 ? PyObjectPtr::Own(origin)
                   : PyObjectPtr::NewRef(type_or_alias);
+}
+
+bool IsDictSubclass(PyObject* absl_nonnull cls) {
+  return PyType_Check(cls) &&
+         PyType_HasFeature(reinterpret_cast<PyTypeObject*>(cls),
+                           Py_TPFLAGS_DICT_SUBCLASS);
 }
 
 // Returns true if `target_class` decays to `tuple`. Anything else is treated as
@@ -171,7 +218,7 @@ class SimpleNamespaceFactory final : public PyKeyValueFactory {
     arolla::python::DCheckPyGIL();
     RETURN_IF_ERROR(CheckKeysAndValuesSize(keys, values));
     if (slot == nullptr) {
-      ASSIGN_OR_RETURN(slot, AllocateTypeInstance(cls_.get()));
+      ASSIGN_OR_RETURN(slot, Preallocate());
     } else if (!Py_IS_TYPE(slot.get(),
                            reinterpret_cast<PyTypeObject*>(cls_.get()))) {
       return absl::InternalError(kInvalidSlotError);
@@ -199,6 +246,122 @@ class SimpleNamespaceFactory final : public PyKeyValueFactory {
 
  private:
   PyObjectPtr cls_;
+};
+
+// A type whose `__new__` can be called without arguments; allocated with
+// `tp_new` and populated with `init_` (`cls.__init__`).
+class TwoPhaseTypeFactory final : public PyKeyValueFactory {
+ public:
+  TwoPhaseTypeFactory(PyObjectPtr cls, PyObjectPtr init,
+                      bool requires_string_keys)
+      : PyKeyValueFactory(requires_string_keys),
+        cls_(std::move(cls)),
+        init_(std::move(init)) {}
+
+  absl::StatusOr<PyObjectPtr absl_nullable> Preallocate() const final {
+    arolla::python::DCheckPyGIL();
+    return AllocateTypeInstance(cls_.get());
+  }
+
+  absl::Status Build(
+      PyObjectPtr absl_nullable& slot,
+      absl::Span<PyObject* absl_nonnull const> keys,
+      absl::Span<const PyObjectPtr absl_nonnull> values) const final {
+    arolla::python::DCheckPyGIL();
+    RETURN_IF_ERROR(CheckKeysAndValuesSize(keys, values));
+    if (slot == nullptr) {
+      ASSIGN_OR_RETURN(slot, Preallocate());
+    } else if (!Py_IS_TYPE(slot.get(),
+                           reinterpret_cast<PyTypeObject*>(cls_.get()))) {
+      return absl::InternalError(kInvalidSlotError);
+    }
+    PyObjectPtr result;
+    if (requires_string_keys()) {
+      PyObjectPtr kwnames;
+      if (!keys.empty()) {
+        ASSIGN_OR_RETURN(kwnames, MakeKwnames(keys));
+      }
+      absl::InlinedVector<PyObject* absl_nonnull, 17> args;
+      args.reserve(1 + values.size());
+      args.push_back(slot.get());
+      for (const PyObjectPtr& v : values) {
+        args.push_back(v.get());
+      }
+      result = arolla::python::PyObject_VectorcallMember(
+          PyObjectPtr::NewRef(init_.get()), args.data(), /*nargsf=*/1,
+          kwnames.get());
+    } else {
+      ASSIGN_OR_RETURN(PyObjectPtr mapping, MakeDict(keys, values));
+      PyObject* args[2] = {slot.get(), mapping.get()};
+      result = arolla::python::PyObject_VectorcallMember(
+          PyObjectPtr::NewRef(init_.get()), args, /*nargsf=*/2,
+          /*kwnames=*/nullptr);
+    }
+    if (result == nullptr) {
+      return arolla::python::StatusWithRawPyErr(
+          absl::StatusCode::kInvalidArgument, "could not construct object");
+    }
+    if (!Py_IsNone(result.get())) {
+      return TypeError(absl::StrCat("__init__() should return None, not '",
+                                    Py_TYPE(result.get())->tp_name, "'"));
+    }
+    return absl::OkStatus();
+  }
+
+ private:
+  PyObjectPtr cls_;
+  PyObjectPtr init_;
+};
+
+// Any other callable; called once with all the `(key, value)` pairs.
+class OnePhaseFactory final : public PyKeyValueFactory {
+ public:
+  OnePhaseFactory(PyObjectPtr callable, bool requires_string_keys)
+      : PyKeyValueFactory(requires_string_keys),
+        callable_(std::move(callable)) {}
+
+  absl::StatusOr<PyObjectPtr absl_nullable> Preallocate() const final {
+    arolla::python::DCheckPyGIL();
+    return nullptr;
+  }
+
+  absl::Status Build(
+      PyObjectPtr absl_nullable& slot,
+      absl::Span<PyObject* absl_nonnull const> keys,
+      absl::Span<const PyObjectPtr absl_nonnull> values) const final {
+    arolla::python::DCheckPyGIL();
+    RETURN_IF_ERROR(CheckKeysAndValuesSize(keys, values));
+    if (slot != nullptr) {
+      return absl::InternalError(kInvalidSlotError);
+    }
+    PyObjectPtr result;
+    if (requires_string_keys()) {
+      PyObjectPtr kwnames;
+      if (!keys.empty()) {
+        ASSIGN_OR_RETURN(kwnames, MakeKwnames(keys));
+      }
+      absl::InlinedVector<PyObject* absl_nonnull, 16> args;
+      args.reserve(values.size());
+      for (const PyObjectPtr& v : values) {
+        args.push_back(v.get());
+      }
+      result = PyObjectPtr::Own(PyObject_Vectorcall(
+          callable_.get(), args.data(), /*nargsf=*/0, kwnames.get()));
+    } else {
+      ASSIGN_OR_RETURN(PyObjectPtr mapping, MakeDict(keys, values));
+      result =
+          PyObjectPtr::Own(PyObject_CallOneArg(callable_.get(), mapping.get()));
+    }
+    if (result == nullptr) {
+      return arolla::python::StatusWithRawPyErr(
+          absl::StatusCode::kInvalidArgument, "could not construct object");
+    }
+    slot = std::move(result);
+    return absl::OkStatus();
+  }
+
+ private:
+  PyObjectPtr callable_;
 };
 
 }  // namespace
@@ -276,6 +439,33 @@ PyKeyValueFactory::SimpleNamespace() {
   static absl::NoDestructor<SimpleNamespaceFactory> factory(
       PyObjectPtr::NewRef(simple_namespace_type));
   return factory.get();
+}
+
+absl::StatusOr<std::unique_ptr<PyKeyValueFactory> absl_nonnull>
+PyKeyValueFactory::ForTargetClass(PyObject* absl_nonnull target_class) {
+  arolla::python::DCheckPyGIL();
+  ASSIGN_OR_RETURN(PyObjectPtr decayed_class, DecayGenericAlias(target_class));
+  if (decayed_class.get() == reinterpret_cast<PyObject*>(&PyDict_Type)) {
+    return std::make_unique<DictFactory>();
+  }
+  ASSIGN_OR_RETURN(PyObject * simple_namespace_type, GetSimpleNamespaceType());
+  if (decayed_class.get() == simple_namespace_type) {
+    return std::make_unique<SimpleNamespaceFactory>(std::move(decayed_class));
+  }
+  const bool requires_string_keys = !IsDictSubclass(decayed_class.get());
+  if (SupportsTwoPhaseConstruction(decayed_class.get())) {
+    // Owned by this function for the lifetime of the process.
+    static PyObject* init_attr = PyUnicode_InternFromString("__init__");
+    PyObjectPtr init = arolla::python::PyType_LookupMemberOrNull(
+        reinterpret_cast<PyTypeObject*>(decayed_class.get()), init_attr);
+    if (init == nullptr) {
+      return absl::InternalError("could not get __init__ of a class");
+    }
+    return std::make_unique<TwoPhaseTypeFactory>(
+        std::move(decayed_class), std::move(init), requires_string_keys);
+  }
+  return std::make_unique<OnePhaseFactory>(std::move(decayed_class),
+                                           requires_string_keys);
 }
 
 }  // namespace koladata::python

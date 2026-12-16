@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections import abc
+import abc
+import collections
+from collections import abc as collections_abc
+import dataclasses
 import types
 import typing
+from typing import Any
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -24,6 +28,38 @@ from koladata.base.py_conversions import testing_clib
 from koladata.types import data_slice as _
 
 PyKeyValueFactory = testing_clib.PyKeyValueFactory
+
+
+@dataclasses.dataclass
+class Node:
+  value: Any = None
+  next: Any = None
+
+
+@dataclasses.dataclass(frozen=True)
+class FrozenNode:
+  value: Any = None
+  next: Any = None
+
+
+Point = collections.namedtuple('Point', ['x', 'y'])
+
+
+class CustomNewDict(dict):
+
+  def __new__(cls, d=()):
+    return super().__new__(cls, d)
+
+
+def _failing_factory(**kw):
+  raise RuntimeError(f'boom: {kw}')
+
+
+class _BadInit:
+
+  def __init__(self, a):  # pylint: disable=return-in-init
+    del a
+    return 1
 
 
 def _build(factory, keys, values):
@@ -51,7 +87,7 @@ class PySequenceTest(parameterized.TestCase):
       (list, list, [1, 2]),
       (list[int], list, [1, 2]),
       (typing.List[int], list, [1, 2]),
-      (abc.Sequence[int], list, [1, 2]),
+      (collections_abc.Sequence[int], list, [1, 2]),
       (types.SimpleNamespace, list, [1, 2]),
       (tuple, tuple, (1, 2)),
       (tuple[int, ...], tuple, (1, 2)),
@@ -130,10 +166,14 @@ class PyKeyValueFactoryTest(parameterized.TestCase):
     self.assertIs(res.self_ref, res)
     self.assertEqual(res.b, 3)
 
-  def test_simple_namespace_requires_string_names(self):
-    factory = PyKeyValueFactory.simple_namespace()
+  @parameterized.parameters(
+      PyKeyValueFactory.simple_namespace,
+      lambda: PyKeyValueFactory.for_target_class(Node),
+      lambda: PyKeyValueFactory.for_target_class(Point),
+  )
+  def test_kwargs_require_string_names(self, get_factory):
     with self.assertRaisesRegex(TypeError, 'must be strings'):
-      _build(factory, [1], [2])
+      _build(get_factory(), [1], [2])
 
   def test_simple_namespace_dunder_keys(self):
     factory = PyKeyValueFactory.simple_namespace()
@@ -147,10 +187,21 @@ class PyKeyValueFactoryTest(parameterized.TestCase):
       (PyKeyValueFactory.dict, [], [], []),
       (PyKeyValueFactory.simple_namespace, {}, ['a'], [1]),
       (PyKeyValueFactory.simple_namespace, {}, [], []),
+      (lambda: PyKeyValueFactory.for_target_class(Node), {}, ['value'], [1]),
+      (
+          lambda: PyKeyValueFactory.for_target_class(collections.OrderedDict),
+          {},
+          ['a'],
+          [1],
+      ),
+      (
+          lambda: PyKeyValueFactory.for_target_class(Point),
+          types.SimpleNamespace(),
+          ['x', 'y'],
+          [1, 2],
+      ),
   )
-  def test_singleton_rejects_invalid_slot(
-      self, get_factory, wrong_slot, keys, values
-  ):
+  def test_rejects_invalid_slot(self, get_factory, wrong_slot, keys, values):
     with self.assertRaisesRegex(
         ValueError, 'must be the result of Preallocate'
     ):
@@ -161,6 +212,10 @@ class PyKeyValueFactoryTest(parameterized.TestCase):
       (PyKeyValueFactory.dict, ['a'], [1, 2]),
       (PyKeyValueFactory.simple_namespace, ['a', 'b'], [1]),
       (PyKeyValueFactory.simple_namespace, ['a'], [1, 2]),
+      (lambda: PyKeyValueFactory.for_target_class(Node), ['a', 'b'], [1]),
+      (lambda: PyKeyValueFactory.for_target_class(Node), ['a'], [1, 2]),
+      (lambda: PyKeyValueFactory.for_target_class(Point), ['a', 'b'], [1]),
+      (lambda: PyKeyValueFactory.for_target_class(Point), ['a'], [1, 2]),
   )
   def test_mismatched_keys_and_values_length(self, get_factory, keys, values):
     with self.assertRaisesRegex(ValueError, 'same size'):
@@ -169,6 +224,179 @@ class PyKeyValueFactoryTest(parameterized.TestCase):
   def test_dict_unhashable_key_error(self):
     with self.assertRaisesRegex(TypeError, 'unhashable'):
       _build(PyKeyValueFactory.dict(), [[]], [1])
+
+  @parameterized.parameters(
+      (dict, False, True, [1, 'b'], [2, 3], {1: 2, 'b': 3}),
+      (dict[Any, Any], False, True, [1, 'b'], [2, 3], {1: 2, 'b': 3}),
+      (dict[str, int], False, True, ['a', 'b'], [2, 3], {'a': 2, 'b': 3}),
+      (typing.Dict[Any, Any], False, True, [1, 'b'], [2, 3], {1: 2, 'b': 3}),
+      (
+          typing.Dict[str, int],
+          False,
+          True,
+          ['a', 'b'],
+          [2, 3],
+          {'a': 2, 'b': 3},
+      ),
+      (
+          collections.OrderedDict,
+          False,
+          True,
+          [1, 'b'],
+          [2, 3],
+          collections.OrderedDict([(1, 2), ('b', 3)]),
+      ),
+      (
+          collections.OrderedDict[Any, Any],
+          False,
+          True,
+          [1, 'b'],
+          [2, 3],
+          collections.OrderedDict([(1, 2), ('b', 3)]),
+      ),
+      (
+          collections.OrderedDict[str, int],
+          False,
+          True,
+          ['a', 'b'],
+          [2, 3],
+          collections.OrderedDict([('a', 2), ('b', 3)]),
+      ),
+      (
+          CustomNewDict,
+          False,
+          False,
+          [1, 'b'],
+          [2, 3],
+          CustomNewDict({1: 2, 'b': 3}),
+      ),
+      (
+          types.SimpleNamespace,
+          True,
+          True,
+          ['a', 'b'],
+          [1, 2],
+          types.SimpleNamespace(a=1, b=2),
+      ),
+      (Node, True, True, ['value', 'next'], [1, 2], Node(1, 2)),
+      (FrozenNode, True, True, ['value', 'next'], [1, 2], FrozenNode(1, 2)),
+      (Point, True, False, ['x', 'y'], [1, 2], Point(1, 2)),
+      (
+          lambda **kw: ('built', kw),
+          True,
+          False,
+          ['a'],
+          [1],
+          ('built', {'a': 1}),
+      ),
+  )
+  def test_for_target_class(
+      self,
+      target_cls,
+      requires_string_keys,
+      two_phase,
+      keys,
+      values,
+      expected,
+  ):
+    factory = PyKeyValueFactory.for_target_class(target_cls)
+    self.assertEqual(factory.requires_string_keys(), requires_string_keys)
+    self.assertEqual(factory.preallocate() is not None, two_phase)
+    for res in (
+        factory.build(None, keys, values),
+        _build(factory, keys, values),
+    ):
+      self.assertIs(type(res), type(expected))
+      self.assertEqual(res, expected)
+
+  @parameterized.parameters(
+      (collections.OrderedDict, collections.OrderedDict()),
+      (Node, Node()),
+      (lambda **kw: kw, {}),
+  )
+  def test_empty_keys(self, cls, expected):
+    factory = PyKeyValueFactory.for_target_class(cls)
+    self.assertEqual(factory.build(None, [], []), expected)
+    self.assertEqual(_build(factory, [], []), expected)
+
+  def test_custom_metaclass_call_uses_one_phase(self):
+    calls = []
+
+    class CustomMeta(type):
+
+      def __call__(cls, **kwargs):
+        calls.append(kwargs)
+        return super().__call__(**kwargs)
+
+    class CustomObj(metaclass=CustomMeta):
+
+      def __init__(self, a):
+        self.a = a
+
+    factory = PyKeyValueFactory.for_target_class(CustomObj)
+    self.assertIsNone(factory.preallocate())
+    res = _build(factory, ['a'], [1])
+    self.assertIs(type(res), CustomObj)
+    self.assertEqual(res.a, 1)
+    self.assertEqual(calls, [{'a': 1}])
+
+  @parameterized.parameters(
+      (collections.OrderedDict, 1),
+      (Node, 'next'),
+      (FrozenNode, 'next'),
+  )
+  def test_two_phase_supports_cycles(self, cls, key):
+    factory = PyKeyValueFactory.for_target_class(cls)
+    slot = factory.preallocate()
+    self.assertIs(type(slot), cls)
+    res = factory.build(slot, [key], [slot])
+    self.assertIs(res, slot)
+    self.assertIs(res[key] if isinstance(res, dict) else getattr(res, key), res)
+
+  @parameterized.parameters(
+      (Node, ['unknown'], [1], TypeError, 'unexpected keyword argument'),
+      (_failing_factory, ['a'], [1], RuntimeError, 'boom'),
+      (
+          _BadInit,
+          ['a'],
+          [1],
+          TypeError,
+          r"__init__\(\) should return None, not 'int'",
+      ),
+  )
+  def test_build_errors_are_propagated(
+      self, target_cls, keys, values, exc_type, message_regex
+  ):
+    factory = PyKeyValueFactory.for_target_class(target_cls)
+    with self.assertRaisesRegex(exc_type, message_regex):
+      _build(factory, keys, values)
+
+  def test_two_phase_staticmethod_init(self):
+    calls = []
+
+    class StaticInit:
+
+      @staticmethod
+      def __init__(**kwargs):
+        calls.append(kwargs)
+
+    factory = PyKeyValueFactory.for_target_class(StaticInit)
+    res = _build(factory, ['a'], [1])
+    self.assertIs(type(res), StaticInit)
+    self.assertEqual(calls, [{'a': 1}])
+
+  def test_two_phase_preallocate_error_is_propagated(self):
+    class Abstract(abc.ABC):
+
+      @abc.abstractmethod
+      def f(self):
+        pass
+
+    factory = PyKeyValueFactory.for_target_class(Abstract)
+    with self.assertRaisesRegex(TypeError, "Can't instantiate abstract class"):
+      factory.preallocate()
+    with self.assertRaisesRegex(TypeError, "Can't instantiate abstract class"):
+      factory.build(None, [], [])
 
 
 if __name__ == '__main__':

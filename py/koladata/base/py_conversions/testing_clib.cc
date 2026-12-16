@@ -87,6 +87,11 @@ PYBIND11_MODULE(testing_clib, m) {
                 PyKeyValueFactory::SimpleNamespace());
           },
           py::return_value_policy::reference)
+      .def_static("for_target_class",
+                  [](py::handle target_class) {
+                    return arolla::python::pybind11_unstatus_or(
+                        PyKeyValueFactory::ForTargetClass(target_class.ptr()));
+                  })
       .def("requires_string_keys", &PyKeyValueFactory::requires_string_keys)
       .def("preallocate",
            [](const PyKeyValueFactory& self) -> py::object {

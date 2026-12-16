@@ -17,6 +17,8 @@
 
 #include <Python.h>
 
+#include <memory>
+
 #include "absl/base/nullability.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -48,16 +50,15 @@ absl::Status BuildPySequence(
     absl::Span<const arolla::python::PyObjectPtr absl_nonnull> items);
 
 // Constructs Python key-value containers (`dict`, `types.SimpleNamespace`,
-// etc.).
+// dataclasses, `dict` subclasses, and arbitrary callables).
 //
-// In the common case without circular references, callers skip `Preallocate`
-// and pass a null `slot` to `Build`, which allocates and initializes the
-// instance immediately (avoiding draining CPython's per-class inline-values
-// key cache when many instances are allocated before `__init__`). When breaking
-// circular references, callers can call `Preallocate` first to obtain an empty
+// In the common case, callers skip `Preallocate` and pass a null `slot` to
+// `Build`, which allocates and initializes the instance immediately. To break
+// circular references, callers first call `Preallocate` to obtain an empty
 // instance and later pass that `slot` to `Build` to populate it in place.
-// One-phase factories return nullptr from `Preallocate` and do not support
-// circular references.
+//
+// Some factories do not support preallocation; their `Preallocate` returns
+// nullptr, so they cannot be used to break circular references.
 //
 // Holds references to Python objects, so all operations (including destruction)
 // require holding the GIL.
@@ -74,6 +75,20 @@ class PyKeyValueFactory {
   static absl::StatusOr<const PyKeyValueFactory* absl_nonnull>
   SimpleNamespace();
 
+  // Returns a factory for converting a Koda dict or entity to `target_class`
+  // (decaying `GenericAlias` such as `dict[K, V]` first).
+  //
+  // Supports classes constructible as `cls({k1: v1, ...})` (for `dict`
+  // subclasses) or `cls(k1=v1, ...)` (otherwise, e.g. dataclasses,
+  // `types.SimpleNamespace`, or callables). If the class uses the default
+  // `__new__` (and default metaclass `__call__`), `Preallocate` constructs an
+  // empty instance via `cls.__new__(cls)` and `Build` initializes it via
+  // `slot.__init__(...)` (with direct fast paths for `dict` and
+  // `types.SimpleNamespace`); otherwise `Preallocate` returns nullptr and
+  // `Build` calls `cls` directly.
+  static absl::StatusOr<std::unique_ptr<PyKeyValueFactory> absl_nonnull>
+  ForTargetClass(PyObject* absl_nonnull target_class);
+
   // Returns true if `Build` requires keys to be Python `str` (when passed as
   // keyword arguments or attributes), and false when arbitrary keys are
   // accepted (e.g. `dict` targets).
@@ -85,10 +100,10 @@ class PyKeyValueFactory {
   virtual absl::StatusOr<arolla::python::PyObjectPtr absl_nullable>
   Preallocate() const = 0;
 
-  // Phase 2: `slot` must be null or the result of `Preallocate`, and
-  // `keys.size()` must equal `values.size()`. If `slot` is not null, the
-  // pre-allocated instance is populated in place; otherwise, a new object is
-  // constructed and stored into `slot`.
+  // Phase 2: `slot` must be null or the result of `Preallocate`, `keys.size()`
+  // must equal `values.size()`, and `keys` must contain unique keys. If `slot`
+  // is not null, the pre-allocated instance is populated in place; otherwise, a
+  // new object is constructed and stored into `slot`.
   virtual absl::Status Build(
       arolla::python::PyObjectPtr absl_nullable& slot,
       absl::Span<PyObject* absl_nonnull const> keys,
