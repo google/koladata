@@ -38,7 +38,8 @@ namespace koladata::internal {
 // from `target_schema_databag` and passthrough `SCHEMA` values from `databag`.
 //
 // `NoFollow` schemas (in source or target) and `OBJECT` targets are rejected.
-// ObjectIds are preserved.
+// ObjectIds are preserved except dicts cast to entities, which receive
+// deterministic entity UUIDs derived from each dict ObjectId.
 class DeepCastOp {
  public:
   // Checks whether `from_schema` is statically allowed to be cast to

@@ -47,14 +47,19 @@ namespace {
 
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
+using ::koladata::internal::testing::DataItemWith;
 using ::koladata::internal::testing::IsEquivalentTo;
 using ::koladata::internal::testing::deep_op_utils::DbParam;
 using ::koladata::internal::testing::deep_op_utils::DeepOpTest;
 using ::koladata::internal::testing::deep_op_utils::kFallbackDb;
 using ::koladata::internal::testing::deep_op_utils::kMainDb;
 using ::koladata::internal::testing::deep_op_utils::test_param_values;
+using ::testing::AllOf;
+using ::testing::Each;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
+using ::testing::Matcher;
+using ::testing::Property;
 
 bool TestCompatible(const DataItem& from, const DataItem& to) {
   if (from == schema::kObject || to == schema::kObject) {
@@ -72,6 +77,13 @@ bool TestCompatible(const DataItem& from, const DataItem& to) {
 
 DataSliceImpl Slice(std::initializer_list<DataItem> items) {
   return DataSliceImpl::Create(absl::Span<const DataItem>(items));
+}
+
+DataItem TextItem(const char* s) { return DataItem(arolla::Text(s)); }
+
+Matcher<DataItem> IsEntityUuid() {
+  return DataItemWith<ObjectId>(AllOf(Property(&ObjectId::IsUuid, true),
+                                      Property(&ObjectId::IsEntity, true)));
 }
 
 absl::StatusOr<std::pair<DataSliceImpl, DataSliceImpl>>
@@ -462,6 +474,250 @@ TEST_P(DeepCastDbTest, ListEdgeCasesUnsetEmptyMixedAndDuplicates) {
                             db, target_list_ok));
   EXPECT_THAT(dup_res.db->ExplodeList(non_empty_list, DataBagImpl::ListRange()),
               IsOkAndHolds(ElementsAre(DataItem(1.0), DataItem(2.0))));
+}
+
+constexpr DeepCastParams kAllowDict{.allow_dict_as_entity = true};
+
+TEST_P(DeepCastDbTest, DictAsEntityNestedCyclesAndConflicts) {
+  DataBagImplPtr db = DataBagImpl::CreateEmptyDatabag();
+  DataItem schema_a = AllocateSchema();
+  DataItem schema_b = AllocateSchema();
+  DataItem root_target = AllocateSchema();
+  ASSERT_OK_AND_ASSIGN(DataItem obj_dict_s,
+                       db->CreateDictSchema(DataItem(schema::kString),
+                                            DataItem(schema::kObject)));
+  ASSERT_OK_AND_ASSIGN(DataItem str_int_dict_s,
+                       db->CreateDictSchema(DataItem(schema::kString),
+                                            DataItem(schema::kInt32)));
+  ASSERT_OK_AND_ASSIGN(DataItem str_str_dict_s,
+                       db->CreateDictSchema(DataItem(schema::kString),
+                                            DataItem(schema::kString)));
+  SetSchemaTriples(*db, {{schema_a, {{"x", DataItem(schema::kInt64)}}},
+                         {schema_b, {{"x", DataItem(schema::kFloat64)}}},
+                         {root_target,
+                          {{"a", schema_a},
+                           {"a_dup", schema_a},
+                           {"as_dict", str_str_dict_s},
+                           {"self", root_target}}}});
+
+  DataItem inner_dict(AllocateSingleDict());
+  DataItem kept_dict(AllocateSingleDict());
+  DataItem outer_dict(AllocateSingleDict());
+  ASSERT_OK(db->SetAttr(inner_dict, schema::kSchemaAttr, obj_dict_s));
+  ASSERT_OK(db->SetAttr(kept_dict, schema::kSchemaAttr, obj_dict_s));
+  ASSERT_OK(db->SetAttr(outer_dict, schema::kSchemaAttr, obj_dict_s));
+  ASSERT_OK(db->SetInDict(inner_dict, TextItem("x"), DataItem(5)));
+  ASSERT_OK(db->SetInDict(inner_dict, TextItem("ignored"), TextItem("skip")));
+  ASSERT_OK(db->SetInDict(kept_dict, TextItem("x"), DataItem(7)));
+  ASSERT_OK(db->SetInDict(outer_dict, TextItem("a"), inner_dict));
+  ASSERT_OK(db->SetInDict(outer_dict, TextItem("a_dup"), inner_dict));
+  ASSERT_OK(db->SetInDict(outer_dict, TextItem("as_dict"), kept_dict));
+  ASSERT_OK(db->SetInDict(outer_dict, TextItem("self"), outer_dict));
+
+  ASSERT_OK_AND_ASSIGN(
+      auto res, Cast(outer_dict, obj_dict_s, db, root_target, kAllowDict));
+  EXPECT_THAT(res.values, IsEntityUuid());
+  ASSERT_OK_AND_ASSIGN(DataItem res_a, res.db->GetAttr(res.values, "a"));
+  EXPECT_THAT(res_a, IsEntityUuid());
+  EXPECT_THAT(res.db->GetAttr(res.values, "a_dup"), IsOkAndHolds(res_a));
+  EXPECT_THAT(res.db->GetAttr(res.values, "as_dict"), IsOkAndHolds(kept_dict));
+  EXPECT_THAT(res.db->GetAttr(res.values, "self"), IsOkAndHolds(res.values));
+  EXPECT_THAT(res.db->GetAttr(res_a, "x"), IsOkAndHolds(DataItem(int64_t{5})));
+  EXPECT_THAT(res.db->GetAttr(res_a, "ignored"), IsOkAndHolds(DataItem()));
+  EXPECT_THAT(res.db->GetFromDict(kept_dict, TextItem("x")),
+              IsOkAndHolds(TextItem("7")));
+
+  // Repeated casts produce the same deterministic entity UUIDs.
+  ASSERT_OK_AND_ASSIGN(
+      auto res2, Cast(outer_dict, obj_dict_s, db, root_target, kAllowDict));
+  EXPECT_EQ(res2.values, res.values);
+  EXPECT_THAT(res2.db->GetAttr(res2.values, "a"), IsOkAndHolds(res_a));
+
+  // Casting the same dict to two different target schemas (entity+entity or
+  // entity+dict) is rejected just like entities.
+  DataItem conflict_target = AllocateSchema();
+  SetSchemaTriples(*db,
+                   {{conflict_target, {{"a", schema_a}, {"b", schema_b}}}});
+  DataItem conflict_dict(AllocateSingleDict());
+  ASSERT_OK(db->SetInDict(conflict_dict, TextItem("a"), inner_dict));
+  ASSERT_OK(db->SetInDict(conflict_dict, TextItem("b"), inner_dict));
+  EXPECT_THAT(
+      Cast(conflict_dict, obj_dict_s, db, conflict_target, kAllowDict),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("same object cannot be cast to multiple different")));
+
+  DataItem entity_and_dict_target = AllocateSchema();
+  SetSchemaTriples(*db, {{entity_and_dict_target,
+                          {{"a", schema_a}, {"b", str_str_dict_s}}}});
+  EXPECT_THAT(
+      Cast(conflict_dict, obj_dict_s, db, entity_and_dict_target, kAllowDict),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("same object cannot be cast to multiple different")));
+
+  // Conflicting source schemas on a dict cast as an entity are rejected.
+  DataItem src_conflict_root = AllocateSchema();
+  DataItem src_conflict_target = AllocateSchema();
+  SetSchemaTriples(
+      *db, {{src_conflict_root, {{"a", obj_dict_s}, {"b", str_int_dict_s}}},
+            {src_conflict_target, {{"a", schema_a}, {"b", schema_a}}}});
+  DataItem src_conflict_obj(AllocateSingleObject());
+  SetDataTriples(*db,
+                 {{src_conflict_obj, {{"a", inner_dict}, {"b", inner_dict}}}});
+  EXPECT_THAT(Cast(src_conflict_obj, src_conflict_root, db, src_conflict_target,
+                   kAllowDict),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("multiple schemas found")));
+}
+
+TEST_P(DeepCastDbTest, DictAsEntitySlicesAndObjectGroups) {
+  DataBagImplPtr db = DataBagImpl::CreateEmptyDatabag();
+  DataItem ent_s = AllocateSchema();
+  DataItem target_s = AllocateSchema();
+  ASSERT_OK_AND_ASSIGN(DataItem dict_s,
+                       db->CreateDictSchema(DataItem(schema::kString),
+                                            DataItem(schema::kInt32)));
+  ASSERT_OK_AND_ASSIGN(DataItem dict_s2,
+                       db->CreateDictSchema(DataItem(schema::kString),
+                                            DataItem(schema::kInt64)));
+  SetSchemaTriples(*db, {{ent_s, {{"x", DataItem(schema::kInt32)}}},
+                         {target_s, {{"x", DataItem(schema::kFloat64)}}}});
+
+  DataItem d1(AllocateSingleDict());
+  DataItem d2(AllocateSingleDict());
+  DataItem d3(AllocateSingleDict());
+  DataItem e1(AllocateSingleObject());
+  ASSERT_OK_AND_ASSIGN((auto [big_objs, big_schemas]),
+                       AllocateObjectsWithImplicitSchemas(*db, 4));
+  SetSchemaTriples(*db, {{big_schemas[0], {{"x", DataItem(schema::kInt32)}}},
+                         {big_schemas[1], {{"x", DataItem(schema::kInt64)}}},
+                         {big_schemas[2], {{"x", DataItem(schema::kInt32)}}},
+                         {big_schemas[3], {{"x", DataItem(schema::kInt64)}}}});
+  SetDataTriples(*db, {{d1, {{schema::kSchemaAttr, dict_s}}},
+                       {d2, {{schema::kSchemaAttr, dict_s2}}},
+                       {d3, {{schema::kSchemaAttr, dict_s}}},
+                       {e1, {{schema::kSchemaAttr, ent_s}, {"x", DataItem(4)}}},
+                       {big_objs[0], {{"x", DataItem(6)}}},
+                       {big_objs[1], {{"x", DataItem(int64_t{7})}}},
+                       {big_objs[2], {{"x", DataItem(14)}}},
+                       {big_objs[3], {{"x", DataItem(int64_t{15})}}}});
+  ASSERT_OK(db->SetInDict(d1, TextItem("x"), DataItem(3)));
+  ASSERT_OK(db->SetInDict(d2, TextItem("x"), DataItem(int64_t{8})));
+  ASSERT_OK(db->SetInDict(d3, TextItem("x"), DataItem(9)));
+
+  // Mixed OBJECT slice: dicts (including duplicates and multiple dict schemas)
+  // remap to entity UUIDs, while uniform entities and kBigAlloc implicit-schema
+  // entities preserve ObjectIds and attributes.
+  DataSliceImpl mixed =
+      Slice({d1, e1, big_objs[0], big_objs[1], DataItem(), d1, d2});
+  ASSERT_OK_AND_ASSIGN(auto res, Cast(mixed, DataItem(schema::kObject), db,
+                                      target_s, kAllowDict));
+  EXPECT_TRUE(res.values.ContainsOnlyEntities());
+  EXPECT_THAT(res.values,
+              ElementsAre(IsEntityUuid(), e1, big_objs[0], big_objs[1],
+                          DataItem(), res.values[0], IsEntityUuid()));
+  EXPECT_NE(res.values[6], res.values[0]);
+  EXPECT_THAT(res.db->GetAttr(res.values, "x"),
+              IsOkAndHolds(ElementsAre(DataItem(3.0), DataItem(4.0),
+                                       DataItem(6.0), DataItem(7.0), DataItem(),
+                                       DataItem(3.0), DataItem(8.0))));
+  EXPECT_THAT(res.db->GetAttr(res.values, schema::kSchemaAttr),
+              IsOkAndHolds(Each(DataItem())));
+
+  // Mixed OBJECT slice with big-allocation dicts and big-allocation entities
+  // prunes replaced dict allocation IDs.
+  DataSliceImpl big_dicts =
+      DataSliceImpl::ObjectsFromAllocation(AllocateDicts(4), 4);
+  ASSERT_OK(db->SetAttr(big_dicts, schema::kSchemaAttr,
+                        DataSliceImpl::Create(4, dict_s)));
+  ASSERT_OK(db->SetInDict(big_dicts, DataSliceImpl::Create(4, TextItem("x")),
+                          CreateSlice<int32_t>({10, 11, 12, 13})));
+  DataSliceImpl big_mixed =
+      Slice({big_dicts[0], big_dicts[1], big_dicts[2], big_dicts[3],
+             big_objs[0], big_objs[1], big_objs[2], big_objs[3]});
+  ASSERT_OK_AND_ASSIGN(auto big_res, Cast(big_mixed, DataItem(schema::kObject),
+                                          db, target_s, kAllowDict));
+  EXPECT_TRUE(big_res.values.ContainsOnlyEntities());
+  EXPECT_THAT(big_res.values,
+              ElementsAre(IsEntityUuid(), IsEntityUuid(), IsEntityUuid(),
+                          IsEntityUuid(), big_objs[0], big_objs[1], big_objs[2],
+                          big_objs[3]));
+  EXPECT_THAT(
+      big_res.db->GetAttr(big_res.values, "x"),
+      IsOkAndHolds(ElementsAre(DataItem(10.0), DataItem(11.0), DataItem(12.0),
+                               DataItem(13.0), DataItem(6.0), DataItem(7.0),
+                               DataItem(14.0), DataItem(15.0))));
+
+  // Direct entity-schema cast with allow_dict_as_entity preserves ObjectIds.
+  ASSERT_OK_AND_ASSIGN(auto direct_res,
+                       Cast(e1, ent_s, db, target_s, kAllowDict));
+  EXPECT_EQ(direct_res.values, e1);
+  EXPECT_THAT(direct_res.db->GetAttr(direct_res.values, "x"),
+              IsOkAndHolds(DataItem(4.0)));
+
+  // Sparse all-dict slice under both struct dict schema and OBJECT schema.
+  DataItem expected_d3_uuid;
+  for (const DataItem& src_s : {dict_s, DataItem(schema::kObject)}) {
+    ASSERT_OK_AND_ASSIGN(
+        auto sparse_res,
+        Cast(Slice({d1, DataItem(), d3}), src_s, db, target_s, kAllowDict));
+    EXPECT_TRUE(sparse_res.values.ContainsOnlyEntities());
+    EXPECT_THAT(sparse_res.values,
+                ElementsAre(res.values[0], DataItem(), IsEntityUuid()));
+    if (expected_d3_uuid.has_value()) {
+      EXPECT_EQ(sparse_res.values[2], expected_d3_uuid);
+    } else {
+      expected_d3_uuid = sparse_res.values[2];
+    }
+    EXPECT_THAT(
+        sparse_res.db->GetAttr(sparse_res.values, "x"),
+        IsOkAndHolds(ElementsAre(DataItem(3.0), DataItem(), DataItem(9.0))));
+  }
+}
+
+TEST_P(DeepCastDbTest, DictAsEntityValidationAndEdgeCases) {
+  DataBagImplPtr db = DataBagImpl::CreateEmptyDatabag();
+  ASSERT_OK_AND_ASSIGN(DataItem str_int_dict_s,
+                       db->CreateDictSchema(DataItem(schema::kString),
+                                            DataItem(schema::kInt32)));
+  ASSERT_OK_AND_ASSIGN(
+      DataItem str_mask_dict_s,
+      db->CreateDictSchema(DataItem(schema::kString), DataItem(schema::kMask)));
+  DataItem target_entity_s = AllocateSchema();
+  DataItem empty_entity_s = AllocateSchema();
+  SetSchemaTriples(*db,
+                   {{target_entity_s, {{"x", DataItem(schema::kFloat64)}}}});
+
+  DataItem empty_dict(AllocateSingleDict());
+  ASSERT_OK_AND_ASSIGN(auto empty_res, Cast(empty_dict, str_int_dict_s, db,
+                                            target_entity_s, kAllowDict));
+  EXPECT_THAT(empty_res.values, IsEntityUuid());
+  EXPECT_THAT(empty_res.db->GetAttr(empty_res.values, "x"),
+              IsOkAndHolds(DataItem()));
+
+  // Empty target entity schema remaps dicts to entity UUIDs without reading
+  // attributes.
+  ASSERT_OK_AND_ASSIGN(
+      auto empty_target_res,
+      Cast(empty_dict, str_int_dict_s, db, empty_entity_s, kAllowDict));
+  EXPECT_THAT(empty_target_res.values, IsEntityUuid());
+
+  // Disabled allow_dict_as_entity rejects dict -> entity.
+  EXPECT_THAT(Cast(empty_dict, str_int_dict_s, db, target_entity_s,
+                   {.allow_dict_as_entity = false}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("cannot cast dict schema")));
+
+  // Empty/all-missing dict slice validates value schemas statically.
+  ASSERT_OK_AND_ASSIGN(auto empty_slice_res,
+                       Cast(DataSliceImpl::CreateEmptyAndUnknownType(2),
+                            str_int_dict_s, db, target_entity_s, kAllowDict));
+  EXPECT_EQ(empty_slice_res.values.present_count(), 0);
+  EXPECT_THAT(empty_slice_res.db->GetSchemaAttr(target_entity_s, "x"),
+              IsOkAndHolds(DataItem(schema::kFloat64)));
+  EXPECT_THAT(Cast(DataSliceImpl::CreateEmptyAndUnknownType(2), str_mask_dict_s,
+                   db, target_entity_s, kAllowDict),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("cannot cast schema MASK to FLOAT64")));
 }
 
 TEST_P(DeepCastDbTest, EmptyDictSliceAndEmptyDicts) {

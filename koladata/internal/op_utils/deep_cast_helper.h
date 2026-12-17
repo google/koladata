@@ -20,6 +20,7 @@
 
 #include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "arolla/dense_array/edge.h"
 #include "arolla/qexpr/eval_context.h"
@@ -38,6 +39,10 @@ struct DeepCastParams {
   // If true, target entity schemas may add attributes not present in source
   // schemas; added attributes are left unset (missing) in the result.
   bool allow_new_attrs = false;
+  // If true, dicts with STRING, NONE, or OBJECT (ignoring non-STRING keys)
+  // keys can be cast to entity schemas by looking up entity attribute names as
+  // dict keys.
+  bool allow_dict_as_entity = false;
 };
 
 namespace deep_cast_internal {
@@ -50,6 +55,7 @@ namespace deep_cast_internal {
 // - Includes primitive attributes/items/entries so the caller can cast & write.
 // - Preserves `DenseArrayEdge` for lists (filtering unset lists) and expanded
 //   dict handles for dicts.
+// - Aligns dict-as-entity via target-driven `GetFromDict`.
 // - Splits big-allocation OBJECT slices by attribute schema so every
 //   `EntityAttrTransition` has a uniform `(src_attr_schema,
 //   target_attr_schema)`.
@@ -127,6 +133,15 @@ class DeepCastHelper {
   DeepCastHelper(const DeepCastHelper&) = delete;
   DeepCastHelper& operator=(const DeepCastHelper&) = delete;
 
+  // Returns true if `params_.allow_dict_as_entity` is enabled, `src_schema` is
+  // a dict schema in `src_db`, and `target_schema` is an entity schema in
+  // `target_schema_db`.
+  //
+  // Precondition: `src_schema` and `target_schema` are non-`NoFollow` struct
+  // schemas.
+  absl::StatusOr<bool> IsDictAsEntity(const DataItem& src_schema,
+                                      const DataItem& target_schema) const;
+
   // Resolves `__schema__` for `objects`, splits by schema allocation
   // (splitting any schema allocation containing container schema attributes
   // into uniform schemas), and invokes `callback` for each group. Returns
@@ -176,6 +191,13 @@ class DeepCastHelper {
                                   const DataItem& target_keys_schema,
                                   const DataItem& target_values_schema,
                                   ChildCallback callback);
+
+  absl::Status ForEachDictAsEntityAttr(const DataSliceImpl& dicts,
+                                       const DataItem& src_schema,
+                                       const DataItem& target_schema,
+                                       const DictSchemaInfo& src_dict,
+                                       const ObjectSchemaInfo& target_entity,
+                                       ChildCallback callback);
 
   absl::Status ForEachEntityAttr(const DataSliceImpl& entities,
                                  const DataItem& src_schema,

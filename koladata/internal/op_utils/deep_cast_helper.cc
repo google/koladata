@@ -24,6 +24,7 @@
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "arolla/util/status_macros_backport.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "arolla/dense_array/dense_array.h"
@@ -34,6 +35,7 @@
 #include "koladata/internal/data_bag.h"
 #include "koladata/internal/data_item.h"
 #include "koladata/internal/data_slice.h"
+#include "koladata/internal/dtype.h"
 #include "koladata/internal/object_id.h"
 #include "koladata/internal/op_utils/group_by_utils.h"
 #include "koladata/internal/op_utils/presence_and.h"
@@ -50,6 +52,26 @@ absl::string_view SchemaKindName(const EntitySchemaInfo& info) {
 }
 
 }  // namespace
+
+absl::StatusOr<bool> DeepCastHelper::IsDictAsEntity(
+    const DataItem& src_schema, const DataItem& target_schema) const {
+  DCHECK(src_schema.is_struct_schema());
+  DCHECK(target_schema.is_struct_schema());
+  DCHECK(!src_schema.value<ObjectId>().IsNoFollowSchema());
+  DCHECK(!target_schema.value<ObjectId>().IsNoFollowSchema());
+  if (!params_.allow_dict_as_entity) {
+    return false;
+  }
+  ASSIGN_OR_RETURN(EntitySchemaInfo src_info,
+                   GetEntitySchemaInfo(src_schema, src_db_, src_fb_));
+  if (!std::holds_alternative<DictSchemaInfo>(src_info)) {
+    return false;
+  }
+  ASSIGN_OR_RETURN(
+      EntitySchemaInfo target_info,
+      GetEntitySchemaInfo(target_schema, target_schema_db_, target_schema_fb_));
+  return std::holds_alternative<ObjectSchemaInfo>(target_info);
+}
 
 absl::Status DeepCastHelper::ForEachObjectGroup(DataSliceImpl objects,
                                                 ObjectGroupCallback callback) {
@@ -240,15 +262,19 @@ absl::Status DeepCastHelper::ForEachChildOfEntities(
   }
 
   if (const auto* src_dict = std::get_if<DictSchemaInfo>(&src_info)) {
-    const auto* target_dict = std::get_if<DictSchemaInfo>(&target_info);
-    if (target_dict == nullptr) {
+    if (const auto* target_dict = std::get_if<DictSchemaInfo>(&target_info)) {
+      return ForEachDictEntries(
+          entities, src_dict->keys_schema, src_dict->values_schema,
+          target_dict->keys_schema, target_dict->values_schema, callback);
+    }
+    const auto* target_entity = std::get_if<ObjectSchemaInfo>(&target_info);
+    if (target_entity == nullptr || !params_.allow_dict_as_entity) {
       return absl::InvalidArgumentError(absl::StrFormat(
           "cannot cast dict schema %v to %s schema %v", src_schema,
           SchemaKindName(target_info), target_schema));
     }
-    return ForEachDictEntries(entities, src_dict->keys_schema,
-                              src_dict->values_schema, target_dict->keys_schema,
-                              target_dict->values_schema, callback);
+    return ForEachDictAsEntityAttr(entities, src_schema, target_schema,
+                                   *src_dict, *target_entity, callback);
   }
 
   return ForEachEntityAttr(entities, src_schema, target_schema,
@@ -315,6 +341,52 @@ absl::Status DeepCastHelper::ForEachDictEntries(
                                  .src_values_schema = src_values_schema,
                                  .target_keys_schema = target_keys_schema,
                                  .target_values_schema = target_values_schema});
+}
+
+absl::Status DeepCastHelper::ForEachDictAsEntityAttr(
+    const DataSliceImpl& dicts, const DataItem& src_schema,
+    const DataItem& target_schema, const DictSchemaInfo& src_dict,
+    const ObjectSchemaInfo& target_entity, ChildCallback callback) {
+  if (src_dict.keys_schema != schema::kString &&
+      src_dict.keys_schema != schema::kObject &&
+      src_dict.keys_schema != schema::kNone) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "cannot cast dict schema %v with keys schema %v to entity schema %v; "
+        "dict keys schema must be STRING, OBJECT, or NONE",
+        src_schema, src_dict.keys_schema, target_schema));
+  }
+  // When target entity has no attributes, `GetFromDict` is not called below, so
+  // validate that all present items are dicts directly. Fall back to a per-item
+  // check if `ContainsOnlyDicts()` returns false, since dense big-alloc slices
+  // may carry unpruned non-dict `AllocationId`s.
+  if (target_entity.attr_names.empty() && !dicts.ContainsOnlyDicts()) {
+    bool all_dicts = true;
+    dicts.values<ObjectId>().ForEachPresent(
+        [&](int64_t /*idx*/, ObjectId id) { all_dicts &= id.IsDict(); });
+    if (!all_dicts) {
+      return absl::FailedPreconditionError("dicts expected");
+    }
+  }
+  for (const DataItem& name_item : target_entity.attr_names) {
+    absl::string_view attr_name = name_item.value<arolla::Text>().view();
+    ASSIGN_OR_RETURN(DataItem target_attr_schema,
+                     target_schema_db_.GetSchemaAttr(target_schema, attr_name,
+                                                     target_schema_fb_));
+    DataSliceImpl values;
+    if (dicts.size() > 0) {
+      ASSIGN_OR_RETURN(
+          values,
+          src_db_.GetFromDict(
+              dicts, DataSliceImpl::Create(dicts.size(), name_item), src_fb_));
+    }
+    RETURN_IF_ERROR(callback(EntityAttrTransition{
+        .objects = dicts,
+        .attr_name = attr_name,
+        .values = std::move(values),
+        .src_attr_schema = src_dict.values_schema,
+        .target_attr_schema = std::move(target_attr_schema)}));
+  }
+  return absl::OkStatus();
 }
 
 absl::Status DeepCastHelper::ForEachEntityAttr(

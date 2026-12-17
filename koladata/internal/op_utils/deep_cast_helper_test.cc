@@ -596,10 +596,17 @@ TEST_P(DeepCastHelperTest, ForEachChildOfEntitiesKindMismatches) {
               StatusIs(absl::StatusCode::kInvalidArgument,
                        AllOf(HasSubstr("cannot cast list schema"),
                              HasSubstr("to entity schema"))));
-  EXPECT_THAT(ChildrenOfEntities(db, db, dicts, dict_schema, list_schema),
+  for (bool allow_dict : {false, true}) {
+    EXPECT_THAT(ChildrenOfEntities(db, db, dicts, dict_schema, list_schema,
+                                   {.allow_dict_as_entity = allow_dict}),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         AllOf(HasSubstr("cannot cast dict schema"),
+                               HasSubstr("to list schema"))));
+  }
+  EXPECT_THAT(ChildrenOfEntities(db, db, dicts, dict_schema, entity_schema),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        AllOf(HasSubstr("cannot cast dict schema"),
-                             HasSubstr("to list schema"))));
+                             HasSubstr("to entity schema"))));
   EXPECT_THAT(
       ChildrenOfEntities(db, db, DataSliceImpl::CreateEmptyAndUnknownType(0),
                          entity_schema, dict_schema),
@@ -744,5 +751,155 @@ TEST_P(DeepCastHelperDbTest, ForEachChildOfObjectsEmpty) {
               IsOkAndHolds(IsEmpty()));
 }
 
+TEST_P(DeepCastHelperTest, ForEachChildOfEntitiesDictAsEntity) {
+  auto db = DataBagImpl::CreateEmptyDatabag();
+  auto dicts = AllocateEmptyDicts(2);
+  auto entities = AllocateEmptyObjects(2);
+  auto str_dict_schema = AllocateSchema();
+  auto obj_dict_schema = AllocateSchema();
+  auto none_dict_schema = AllocateSchema();
+  auto int_dict_schema = AllocateSchema();
+  auto target_schema = AllocateSchema();
+  auto empty_entity_schema = AllocateSchema();
+
+  ASSERT_OK(db->SetInDict(dicts[0], TextItem("x"), DataItem(10)));
+  ASSERT_OK(db->SetInDict(dicts[0], DataItem(2), TextItem("ignored")));
+  ASSERT_OK(db->SetInDict(dicts[1], TextItem("x"), DataItem(20)));
+  SetSchemaTriples(
+      *db, {{str_dict_schema,
+             {{schema::kDictKeysSchemaAttr, DataItem(schema::kString)},
+              {schema::kDictValuesSchemaAttr, DataItem(schema::kInt32)}}},
+            {obj_dict_schema,
+             {{schema::kDictKeysSchemaAttr, DataItem(schema::kObject)},
+              {schema::kDictValuesSchemaAttr, DataItem(schema::kObject)}}},
+            {none_dict_schema,
+             {{schema::kDictKeysSchemaAttr, DataItem(schema::kNone)},
+              {schema::kDictValuesSchemaAttr, DataItem(schema::kInt32)}}},
+            {int_dict_schema,
+             {{schema::kDictKeysSchemaAttr, DataItem(schema::kInt32)},
+              {schema::kDictValuesSchemaAttr, DataItem(schema::kInt32)}}},
+            {target_schema, {{"x", DataItem(schema::kFloat32)}}}});
+
+  DeepCastParams params{.allow_dict_as_entity = true};
+
+  // Populated STRING-keyed and OBJECT-keyed dicts (ignoring non-STRING keys).
+  EXPECT_THAT(
+      ChildrenOfEntities(db, db, dicts, str_dict_schema, target_schema, params),
+      IsOkAndHolds(ElementsAre(EntityAttrTransitionIs(
+          IsEquivalentTo(dicts), "x",
+          IsEquivalentTo(CreateSlice<int>({10, 20})), DataItem(schema::kInt32),
+          DataItem(schema::kFloat32)))));
+  EXPECT_THAT(
+      ChildrenOfEntities(db, db, dicts, obj_dict_schema, target_schema, params),
+      IsOkAndHolds(ElementsAre(EntityAttrTransitionIs(
+          IsEquivalentTo(dicts), "x",
+          IsEquivalentTo(CreateSlice<int>({10, 20})), DataItem(schema::kObject),
+          DataItem(schema::kFloat32)))));
+
+  // NONE-keyed empty dicts are accepted.
+  auto empty_dicts = AllocateEmptyDicts(2);
+  EXPECT_THAT(ChildrenOfEntities(db, db, empty_dicts, none_dict_schema,
+                                 target_schema, params),
+              IsOkAndHolds(ElementsAre(EntityAttrTransitionIs(
+                  IsEquivalentTo(empty_dicts), "x",
+                  Property(&DataSliceImpl::present_count, 0),
+                  DataItem(schema::kInt32), DataItem(schema::kFloat32)))));
+
+  // Empty target entity schema accepts dicts (including dense big-alloc dicts
+  // with stale non-dict allocation IDs) and empty slices, rejects non-dicts.
+  EXPECT_THAT(ChildrenOfEntities(db, db, dicts, str_dict_schema,
+                                 empty_entity_schema, params),
+              IsOkAndHolds(IsEmpty()));
+  auto big_dicts = DataSliceImpl::ObjectsFromAllocation(AllocateDicts(4), 4);
+  AllocationIdSet stale_allocs = big_dicts.allocation_ids();
+  stale_allocs.Insert(Allocate(4));
+  DataSliceImpl dicts_with_stale_alloc = DataSliceImpl::CreateObjectsDataSlice(
+      big_dicts.values<ObjectId>(), std::move(stale_allocs));
+  EXPECT_THAT(ChildrenOfEntities(db, db, dicts_with_stale_alloc,
+                                 str_dict_schema, empty_entity_schema, params),
+              IsOkAndHolds(IsEmpty()));
+  EXPECT_THAT(
+      ChildrenOfEntities(db, db, DataSliceImpl::CreateEmptyAndUnknownType(0),
+                         str_dict_schema, empty_entity_schema, params),
+      IsOkAndHolds(IsEmpty()));
+  EXPECT_THAT(ChildrenOfEntities(db, db, entities, str_dict_schema,
+                                 empty_entity_schema, params),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("dicts expected")));
+
+  // Empty dict slice performs static schema validation.
+  EXPECT_THAT(
+      ChildrenOfEntities(db, db, DataSliceImpl::CreateEmptyAndUnknownType(0),
+                         str_dict_schema, target_schema, params),
+      IsOkAndHolds(ElementsAre(EntityAttrTransitionIs(
+          Property(&DataSliceImpl::size, 0), "x",
+          Property(&DataSliceImpl::size, 0), DataItem(schema::kInt32),
+          DataItem(schema::kFloat32)))));
+  EXPECT_THAT(
+      ChildrenOfEntities(db, db, DataSliceImpl::CreateEmptyAndUnknownType(0),
+                         int_dict_schema, target_schema, params),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("dict keys schema must be STRING, OBJECT, or NONE")));
+}
+
+TEST_P(DeepCastHelperDbTest, IsDictAsEntity) {
+  auto src_db = DataBagImpl::CreateEmptyDatabag();
+  auto target_db = DataBagImpl::CreateEmptyDatabag();
+  auto entity_schema = AllocateSchema();
+  auto list_schema = AllocateSchema();
+  auto dict_schema = AllocateSchema();
+  // Same schema ID with different kinds in `src_db` vs `target_db`.
+  auto shared_id = AllocateSchema();
+  auto malformed_dict_schema = AllocateSchema();
+
+  for (const auto& db : {src_db, target_db}) {
+    DeepOpTest::SetSchemaTriples(
+        *db, {{entity_schema, {{"x", DataItem(schema::kInt32)}}},
+              {list_schema,
+               {{schema::kListItemsSchemaAttr, DataItem(schema::kInt32)}}},
+              {dict_schema,
+               {{schema::kDictKeysSchemaAttr, DataItem(schema::kString)},
+                {schema::kDictValuesSchemaAttr, DataItem(schema::kInt32)}}}});
+  }
+  DeepOpTest::SetSchemaTriples(
+      *src_db, {{shared_id,
+                 {{schema::kDictKeysSchemaAttr, DataItem(schema::kString)},
+                  {schema::kDictValuesSchemaAttr, DataItem(schema::kInt32)}}},
+                {malformed_dict_schema,
+                 {{schema::kDictValuesSchemaAttr, DataItem(schema::kInt32)}}}});
+  DeepOpTest::SetSchemaTriples(
+      *target_db, {{shared_id, {{"x", DataItem(schema::kInt32)}}}});
+
+  ASSERT_OK(RunWithHelper(GetParam(), src_db, target_db,
+                          DeepCastParams{.allow_dict_as_entity = false},
+                          [&](DeepCastHelper& helper) {
+                            EXPECT_THAT(helper.IsDictAsEntity(dict_schema,
+                                                              entity_schema),
+                                        IsOkAndHolds(false));
+                            return absl::OkStatus();
+                          }));
+
+  ASSERT_OK(RunWithHelper(
+      GetParam(), src_db, target_db,
+      DeepCastParams{.allow_dict_as_entity = true},
+      [&](DeepCastHelper& helper) {
+        EXPECT_THAT(helper.IsDictAsEntity(dict_schema, entity_schema),
+                    IsOkAndHolds(true));
+        EXPECT_THAT(helper.IsDictAsEntity(shared_id, shared_id),
+                    IsOkAndHolds(true));
+        EXPECT_THAT(helper.IsDictAsEntity(dict_schema, dict_schema),
+                    IsOkAndHolds(false));
+        EXPECT_THAT(helper.IsDictAsEntity(dict_schema, list_schema),
+                    IsOkAndHolds(false));
+        EXPECT_THAT(helper.IsDictAsEntity(entity_schema, entity_schema),
+                    IsOkAndHolds(false));
+        EXPECT_THAT(helper.IsDictAsEntity(list_schema, entity_schema),
+                    IsOkAndHolds(false));
+        EXPECT_THAT(helper.IsDictAsEntity(malformed_dict_schema, entity_schema),
+                    StatusIs(absl::StatusCode::kInvalidArgument,
+                             HasSubstr("has unexpected attributes")));
+        return absl::OkStatus();
+      }));
+}
 }  // namespace
 }  // namespace koladata::internal::deep_cast_internal

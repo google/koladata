@@ -36,6 +36,7 @@
 #include "arolla/dense_array/dense_array.h"
 #include "arolla/qexpr/eval_context.h"
 #include "arolla/qexpr/operators/dense_array/array_ops.h"
+#include "arolla/qexpr/operators/dense_array/logic_ops.h"
 #include "arolla/qtype/qtype_traits.h"
 #include "arolla/util/cancellation.h"
 #include "arolla/util/traceme.h"
@@ -51,6 +52,7 @@
 #include "koladata/internal/op_utils/presence_and.h"
 #include "koladata/internal/op_utils/schema_tracker.h"
 #include "koladata/internal/op_utils/vectorized_traverser_utils.h"
+#include "koladata/internal/uuid_object.h"
 
 namespace koladata::internal {
 namespace {
@@ -60,6 +62,8 @@ using ::koladata::internal::vectorized_traverser_internal::
     ValidatePrimitiveTypes;
 
 constexpr absl::string_view kVisitedAttrName = "v";
+constexpr absl::string_view kDictAsEntityVisitedAttrName = "d";
+constexpr absl::string_view kDictAsEntitySeed = "__dict_as_entity__";
 
 bool IsNoFollowSchema(const DataItem& schema) {
   return schema.is_struct_schema() &&
@@ -146,6 +150,7 @@ class DeepCastProcessor {
     DataItem src_schema;      // non-NoFollow struct ObjectId or kObject
     DataSliceImpl src_object_schemas;  // set when src_schema == kObject
     DataItem target_schema;            // non-NoFollow struct ObjectId
+    bool is_dict_as_entity = false;
   };
 
   DataSliceImpl CompactObjectIds(const DataSliceImpl& objects) {
@@ -254,10 +259,10 @@ class DeepCastProcessor {
     return casted;
   }
 
-  // Validates schema compatibility, casts leaf values, and enqueues struct
-  // values for BFS traversal:
-  // - For struct `target_schema`: validates `ObjectId`s and enqueues objects
-  //   (or schema-only validation if empty), returning `values` unchanged.
+  // Validates schema compatibility, casts/remaps `values`, and enqueues struct
+  // or `OBJECT` values for BFS traversal:
+  // - For struct `target_schema`: validates `ObjectId`s, enqueues objects (or
+  //   schema-only validation if empty), and remaps dicts-as-entities to UUIDs.
   // - For non-struct `target_schema` (primitives, `ITEMID`, `SCHEMA`):
   //   validates primitive source data and casts via `CastLeafValues`.
   absl::StatusOr<DataSliceImpl> CastAndEnqueue(const DataSliceImpl& values,
@@ -280,9 +285,7 @@ class DeepCastProcessor {
             "cannot cast values %v to schema %v", values, target_schema));
       }
       RETURN_IF_ERROR(RejectSchemaObjects(values, target_schema));
-      RETURN_IF_ERROR(
-          EnqueueObjects(CompactObjectIds(values), src_schema, target_schema));
-      return values;
+      return EnqueueAndRemapObjects(values, src_schema, target_schema);
     }
     return CastLeafValues(values, src_schema, target_schema);
   }
@@ -306,7 +309,8 @@ class DeepCastProcessor {
   template <typename SrcSchemasT>
   absl::StatusOr<DataSliceImpl> DeduplicateAndTrack(
       const DataSliceImpl& src_objs, const SrcSchemasT& src_schemas,
-      const DataItem& target_schema) {
+      const DataItem& target_schema,
+      absl::string_view visited_attr = kVisitedAttrName) {
     RETURN_IF_ERROR(
         src_schema_tracker_.SetSchemaCheckNoConflicts(src_objs, src_schemas));
     if (absl::Status status = target_schema_tracker_.SetSchemaCheckNoConflicts(
@@ -318,17 +322,22 @@ class DeepCastProcessor {
                        status.message()));
     }
     return visited_tracker_->InternalSetUnitAttrAndReturnMissingObjects(
-        src_objs, kVisitedAttrName);
+        src_objs, visited_attr);
   }
 
   absl::Status EnqueueEntities(const DataSliceImpl& src_objs,
                                const DataItem& src_schema,
-                               const DataItem& target_schema) {
+                               const DataItem& target_schema,
+                               bool is_dict_as_entity = false) {
     DCHECK(src_schema.is_struct_schema());
     DCHECK(!src_schema.value<ObjectId>().IsNoFollowSchema());
+    DCHECK(target_schema.is_struct_schema());
     DCHECK_GT(src_objs.present_count(), 0);
-    ASSIGN_OR_RETURN(DataSliceImpl new_src,
-                     DeduplicateAndTrack(src_objs, src_schema, target_schema));
+    ASSIGN_OR_RETURN(
+        DataSliceImpl new_src,
+        DeduplicateAndTrack(src_objs, src_schema, target_schema,
+                            is_dict_as_entity ? kDictAsEntityVisitedAttrName
+                                              : kVisitedAttrName));
     if (new_src.present_count() == 0) {
       // Every object in `src_objs` was already enqueued and validated under
       // `(src_schema, target_schema)`.
@@ -341,7 +350,8 @@ class DeepCastProcessor {
                                   target_schema.value<ObjectId>());
     queue_.push_back(QueuedSlice{.src_slice = std::move(new_src),
                                  .src_schema = src_schema,
-                                 .target_schema = target_schema});
+                                 .target_schema = target_schema,
+                                 .is_dict_as_entity = is_dict_as_entity});
     return absl::OkStatus();
   }
 
@@ -378,33 +388,75 @@ class DeepCastProcessor {
     return absl::OkStatus();
   }
 
-  absl::Status EnqueueObjects(DataSliceImpl dense_src,
-                              const DataItem& src_schema,
-                              const DataItem& target_schema) {
+  absl::StatusOr<DataSliceImpl> EnqueueAndRemapObjects(
+      const DataSliceImpl& values, const DataItem& src_schema,
+      const DataItem& target_schema) {
+    DataSliceImpl dense_src = CompactObjectIds(values);
+    bool any_dict_as_entity = false;
+    bool all_dict_as_entity = true;
+    auto enqueue_uniform = [&](const DataSliceImpl& objs,
+                               const DataItem& schema) -> absl::Status {
+      ASSIGN_OR_RETURN(bool is_dict_as_entity,
+                       helper_.IsDictAsEntity(schema, target_schema));
+      if (is_dict_as_entity) {
+        any_dict_as_entity = true;
+      } else {
+        all_dict_as_entity = false;
+      }
+      return EnqueueEntities(objs, schema, target_schema, is_dict_as_entity);
+    };
+
     if (src_schema.is_struct_schema()) {
-      return EnqueueEntities(dense_src, src_schema, target_schema);
+      RETURN_IF_ERROR(enqueue_uniform(dense_src, src_schema));
+    } else {
+      DCHECK_EQ(src_schema, schema::kObject);
+      RETURN_IF_ERROR(helper_.ForEachObjectGroup(
+          std::move(dense_src),
+          [&](DeepCastHelper::ObjectGroup group) -> absl::Status {
+            RETURN_IF_ERROR(arolla::CheckCancellation());
+            switch (group.kind) {
+              case DeepCastHelper::ObjectGroup::Kind::kUniform:
+                RETURN_IF_ERROR(
+                    CheckSchemasCompatible(group.schema, target_schema));
+                return enqueue_uniform(group.objects, group.schema);
+              case DeepCastHelper::ObjectGroup::Kind::kBigAlloc:
+                all_dict_as_entity = false;
+                return EnqueueBigAllocObjects(
+                    group.objects, std::move(group.schemas), target_schema);
+            }
+            ABSL_UNREACHABLE();
+          }));
     }
-    DCHECK_EQ(src_schema, schema::kObject);
-    return helper_.ForEachObjectGroup(
-        std::move(dense_src),
-        [&](DeepCastHelper::ObjectGroup group) -> absl::Status {
-          switch (group.kind) {
-            case DeepCastHelper::ObjectGroup::Kind::kUniform:
-              RETURN_IF_ERROR(
-                  CheckSchemasCompatible(group.schema, target_schema));
-              return EnqueueEntities(group.objects, group.schema,
-                                     target_schema);
-            case DeepCastHelper::ObjectGroup::Kind::kBigAlloc:
-              return EnqueueBigAllocObjects(
-                  group.objects, std::move(group.schemas), target_schema);
-          }
-          ABSL_UNREACHABLE();
-        });
+    if (!any_dict_as_entity) {
+      return values;
+    }
+    DataSliceImpl to_remap = values;
+    if (!all_dict_as_entity) {
+      ASSIGN_OR_RETURN(
+          DataSliceImpl dict_mask,
+          visited_tracker_->GetAttr(values, kDictAsEntityVisitedAttrName));
+      ASSIGN_OR_RETURN(to_remap, PresenceAndOp()(values, dict_mask));
+    }
+    ASSIGN_OR_RETURN(DataSliceImpl entities,
+                     CreateUuidWithMainObject(to_remap, kDictAsEntitySeed));
+    if (all_dict_as_entity) {
+      return entities;
+    }
+    // Use `DataSliceImpl::Create` to prune replaced dict allocation IDs so the
+    // returned slice carries only entity allocations.
+    ASSIGN_OR_RETURN(ObjectIdArray merged,
+                     arolla::DenseArrayPresenceOrOp()(
+                         &eval_ctx_, entities.values<ObjectId>(),
+                         values.values<ObjectId>()));
+    return DataSliceImpl::Create(std::move(merged));
   }
+
   absl::Status HandleChildTransition(
-      const DeepCastHelper::ChildTransition& transition) {
+      const DeepCastHelper::ChildTransition& transition,
+      const DataSliceImpl* absl_nullable target_objs_override = nullptr) {
     if (const auto* t =
             std::get_if<DeepCastHelper::ListTransition>(&transition)) {
+      DCHECK(target_objs_override == nullptr);
       if (!t->edge.has_value()) {
         return CheckAndEnqueueSchemaPair(t->src_item_schema,
                                          t->target_item_schema);
@@ -416,6 +468,7 @@ class DeepCastProcessor {
     }
     if (const auto* t =
             std::get_if<DeepCastHelper::DictTransition>(&transition)) {
+      DCHECK(target_objs_override == nullptr);
       if (t->expanded_dicts.size() == 0) {
         RETURN_IF_ERROR(CheckAndEnqueueSchemaPair(t->src_keys_schema,
                                                   t->target_keys_schema));
@@ -438,6 +491,10 @@ class DeepCastProcessor {
     ASSIGN_OR_RETURN(
         DataSliceImpl casted,
         CastAndEnqueue(t.values, t.src_attr_schema, t.target_attr_schema));
+    if (target_objs_override != nullptr) {
+      DCHECK_EQ(target_objs_override->size(), t.objects.size());
+      return SetAttrSkipMissing(*target_objs_override, t.attr_name, casted);
+    }
     return SetAttrSkipMissing(t.objects, t.attr_name, casted);
   }
 
@@ -446,16 +503,29 @@ class DeepCastProcessor {
       RETURN_IF_ERROR(arolla::CheckCancellation());
       QueuedSlice q = std::move(queue_.front());
       queue_.pop_front();
-      auto on_child = [&](const DeepCastHelper::ChildTransition& transition) {
-        return HandleChildTransition(transition);
-      };
       if (q.src_schema == schema::kObject) {
+        DCHECK(!q.is_dict_as_entity);
         RETURN_IF_ERROR(helper_.ForEachChildOfObjects(
-            q.src_slice, q.src_object_schemas, q.target_schema, on_child));
-      } else {
-        RETURN_IF_ERROR(helper_.ForEachChildOfEntities(
-            q.src_slice, q.src_schema, q.target_schema, on_child));
+            q.src_slice, q.src_object_schemas, q.target_schema,
+            [&](const DeepCastHelper::ChildTransition& transition) {
+              return HandleChildTransition(transition);
+            }));
+        continue;
       }
+      DataSliceImpl dict_target_objs;
+      RETURN_IF_ERROR(helper_.ForEachChildOfEntities(
+          q.src_slice, q.src_schema, q.target_schema,
+          [&](const DeepCastHelper::ChildTransition& transition)
+              -> absl::Status {
+            if (q.is_dict_as_entity && dict_target_objs.size() == 0) {
+              DCHECK_GT(q.src_slice.size(), 0);
+              ASSIGN_OR_RETURN(
+                  dict_target_objs,
+                  CreateUuidWithMainObject(q.src_slice, kDictAsEntitySeed));
+            }
+            return HandleChildTransition(
+                transition, q.is_dict_as_entity ? &dict_target_objs : nullptr);
+          }));
     }
     return absl::OkStatus();
   }
