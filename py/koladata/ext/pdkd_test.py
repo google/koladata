@@ -117,6 +117,14 @@ class PdkdTest(parameterized.TestCase):
         kd.float64([[1, 2], [3], [], [None, 5]]),
     )
 
+  def test_from_dataframe_duplicate_multi_index(self):
+    index = pd.MultiIndex.from_arrays([[0, 0], [1, 1]])
+    df = pd.DataFrame({'x': [1, 2]}, index=index)
+    with self.assertRaisesRegex(
+        ValueError, 'Indices must not contain duplicates.'
+    ):
+      pdkd.from_dataframe(df)
+
   def test_from_dataframe_non_primitive_df(self):
     df = pd.DataFrame({
         'self_': pd.Series(['$1', '$2', '$3'], dtype=pd.StringDtype()),

@@ -311,6 +311,198 @@ class NpkdTest(parameterized.TestCase):
       ):
         _ = npkd.reshape_based_on_indices(ds, indices)
 
+  @parameterized.named_parameters(
+      (
+          '1d_exact_shape',
+          kd.slice([10, 20]),
+          [np.array([2, 0], dtype=np.int32)],
+          kd.shapes.new(4),
+          kd.slice([20, None, 10, None]),
+      ),
+      (
+          '1d_0d_shape',
+          kd.slice([10, 20]),
+          [np.array([2, 0], dtype=np.uint64)],
+          kd.shapes.new(),
+          kd.slice([20, None, 10]),
+      ),
+      (
+          '2d_ragged_exact_shape',
+          kd.slice([10, None, 30]),
+          [np.array([0, 1, 1]), np.array([0, 0, 1])],
+          kd.shapes.new(3, [1, 2, 2]),
+          kd.slice([[10], [None, 30], [None, None]]),
+      ),
+      (
+          '2d_prefix_shape_with_trailing_empty',
+          kd.slice([10, 20, 30]),
+          [np.array([0, 0, 2]), np.array([2, 0, 1])],
+          kd.shapes.new(4),
+          kd.slice([[20, None, 10], [], [None, 30], []]),
+      ),
+      (
+          '3d_ragged_prefix_shape',
+          kd.slice([10, 20]),
+          [np.array([0, 1]), np.array([0, 1]), np.array([2, 0])],
+          kd.shapes.new(2, [1, 2]),
+          kd.slice([[[None, None, 10]], [[], [20]]]),
+      ),
+      (
+          '3d_ragged_exact_shape',
+          kd.slice([10]),
+          [np.array([1]), np.array([0]), np.array([2])],
+          kd.shapes.new(2, [0, 3], [3, 1, 0]),
+          kd.slice([[], [[None, None, 10], [None], []]]),
+      ),
+      (
+          'empty_with_prefix_shape',
+          kd.slice([], kd.OBJECT),
+          [np.array([], dtype=object), np.array([], dtype=float)],
+          kd.shapes.new(2),
+          kd.slice([[], []], kd.OBJECT),
+      ),
+      (
+          'empty_with_exact_shape',
+          kd.slice([], kd.INT32),
+          [np.array([], dtype=np.int64), np.array([], dtype=np.int64)],
+          kd.shapes.new(2, [1, 2]),
+          kd.slice([[None], [None, None]], kd.INT32),
+      ),
+  )
+  def test_reshape_based_on_indices_with_shape_prefix(
+      self, ds, indices, shape_prefix, expected
+  ):
+    kd.testing.assert_equivalent(
+        npkd.reshape_based_on_indices(ds, indices, shape_prefix=shape_prefix),
+        expected,
+    )
+
+  def test_reshape_based_on_indices_preserves_bag_with_missing_values(self):
+    ds = kd.slice([kd.obj(x=1), None, kd.obj(x=3)])
+    res = npkd.reshape_based_on_indices(
+        ds, [np.array([2, 0, 1])], shape_prefix=kd.shapes.new(3)
+    )
+    kd.testing.assert_equivalent(
+        res, kd.slice([None, kd.obj(x=3), kd.obj(x=1)])
+    )
+    kd.testing.assert_equal(res.get_bag(), ds.get_bag())
+
+  @parameterized.named_parameters(
+      (
+          'shape_rank_too_large',
+          kd.slice([1]),
+          [np.array([0])],
+          kd.shapes.new(1, 1),
+          (
+              r'shape_prefix rank \(2\) must not exceed the number of index'
+              r' dimensions \(1\)'
+          ),
+      ),
+      (
+          'float_dtype',
+          kd.slice([1]),
+          [np.array([0.0])],
+          None,
+          'Indices must have integer dtype, got float64',
+      ),
+      (
+          'bool_dtype',
+          kd.slice([1]),
+          [np.array([True])],
+          None,
+          'Indices must have integer dtype, got bool',
+      ),
+      (
+          'timedelta64_dtype',
+          kd.slice([1]),
+          [np.array([1], dtype='timedelta64[ns]')],
+          None,
+          r'Indices must have integer dtype, got timedelta64\[ns\]',
+      ),
+      (
+          'masked_array',
+          kd.slice([1, 2]),
+          [np.ma.array([0, -1], mask=[False, True])],
+          None,
+          'Indices must not contain masked values',
+      ),
+      (
+          'negative_index',
+          kd.slice([1, 2]),
+          [np.array([0, -1])],
+          None,
+          'Indices must be non-negative',
+      ),
+      (
+          'uint64_overflow',
+          kd.slice([1]),
+          [np.array([1 << 63], dtype=np.uint64)],
+          None,
+          'Indices exceed int64 range',
+      ),
+      (
+          'uint64_big_endian_overflow',
+          kd.slice([1]),
+          [np.array([1 << 63], dtype='>u8')],
+          None,
+          'Indices exceed int64 range',
+      ),
+      (
+          'ulonglong_overflow',
+          kd.slice([1]),
+          [np.array([1 << 63], dtype=np.ulonglong)],
+          None,
+          'Indices exceed int64 range',
+      ),
+      (
+          'duplicate_1d',
+          kd.slice([1, 2]),
+          [np.array([0, 0])],
+          None,
+          'Indices must not contain duplicates',
+      ),
+      (
+          'duplicate_1d_with_missing_values',
+          kd.slice([None, None], kd.INT32),
+          [np.array([0, 0])],
+          None,
+          'Indices must not contain duplicates',
+      ),
+      (
+          'duplicate_2d_with_shape',
+          kd.slice([1, 2]),
+          [np.array([0, 0]), np.array([1, 1])],
+          kd.shapes.new(1, [2]),
+          'Indices must not contain duplicates',
+      ),
+      (
+          'oob_empty_shape',
+          kd.slice([1]),
+          [np.array([0])],
+          kd.shapes.new(0),
+          'Index out of bounds at dimension 0',
+      ),
+      (
+          'oob_ragged_dim1',
+          kd.slice([1, 2]),
+          [np.array([0, 1]), np.array([1, 1])],
+          kd.shapes.new(2, [1, 2]),
+          'Index out of bounds at dimension 1',
+      ),
+      (
+          'oob_ragged_dim2',
+          kd.slice([10]),
+          [np.array([1]), np.array([0]), np.array([2])],
+          kd.shapes.new(2, [0, 2], [1, 3]),
+          'Index out of bounds at dimension 2',
+      ),
+  )
+  def test_reshape_based_on_indices_errors(
+      self, ds, indices, shape_prefix, regex
+  ):
+    with self.assertRaisesRegex(ValueError, regex):
+      npkd.reshape_based_on_indices(ds, indices, shape_prefix=shape_prefix)
+
   def test_get_elements_indices_from_ds(self):
     with self.subTest('0d'):
       res = npkd.get_elements_indices_from_ds(kd.item(1))

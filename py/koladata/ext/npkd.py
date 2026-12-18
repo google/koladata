@@ -155,6 +155,8 @@ def get_elements_indices_from_ds(ds: _kd.types.DataSlice) -> list[_np.ndarray]:
 def reshape_based_on_indices(
     ds: _kd.types.DataSlice,
     indices: list[_np.ndarray],
+    *,
+    shape_prefix: _kd.types.JaggedShape | None = None,
 ) -> _kd.types.DataSlice:
   """Reshapes a DataSlice corresponding to the given indices.
 
@@ -177,6 +179,13 @@ def reshape_based_on_indices(
   - 'd': its coordinates are (2, 1); it will be placed in the third row and
   second column of the result.
 
+  With `shape_prefix`, leading dimensions are fixed instead of inferred:
+
+  ds: [a, b]
+  indices: [[0, 0], [1, 0]]
+  shape_prefix: kd.shapes.new(3)
+  result: [[b, a], [], []]
+
   The result DataSlice will have the same number of items as the original
   DataSlice. Its dimensionality will be equal to the number of rows in the
   indices.
@@ -184,8 +193,15 @@ def reshape_based_on_indices(
   Args:
     ds: DataSlice to reshape; can only be 1D.
     indices: list of np arrays representing the DataSlice's indices; it has to
-      be a list of one-dimensional arrays where each row has equal number of
-      elements corresponding to the number of items in the DataSlice.
+      be a list of one-dimensional non-negative integer arrays without duplicate
+      coordinates, where each row has equal number of elements corresponding to
+      the number of items in the DataSlice.
+    shape_prefix: optional JaggedShape fixing the first `shape_prefix.rank()`
+      dimensions of the result (`shape_prefix.rank() <= len(indices)`),
+      preserving trailing empty groups and ragged structure. Any remaining
+      dimensions are inferred from the maximum index plus one (or 0 if empty).
+      Passing a full-rank shape (`shape_prefix.rank() == len(indices)`) fixes
+      every dimension, giving exact shape reconstruction.
 
   Returns:
     DataSlice reshaped based on the given indices.
@@ -194,6 +210,12 @@ def reshape_based_on_indices(
     raise ValueError('Only 1D DataSlice is supported.')
   if not indices:
     raise ValueError('Indices must not be empty.')
+  if shape_prefix is not None and shape_prefix.rank() > len(indices):
+    raise ValueError(
+        f'shape_prefix rank ({shape_prefix.rank()}) must not exceed the number'
+        f' of index dimensions ({len(indices)}).'
+    )
+  index_slices = []
   for index_dimension in indices:
     if len(index_dimension.shape) != 1:
       raise ValueError('Indices must be a list of one-dimensional arrays.')
@@ -202,34 +224,67 @@ def reshape_based_on_indices(
           'Index rows must have the same length as the DataSlice.'
           f' Got {index_dimension.shape} instead of {ds.get_size()}.'
       )
-
-  indices = [  # pyrefly: ignore[bad-assignment]
-      _kd.slice(_arolla.dense_array_int64(index_dimension))
-      for index_dimension in indices
-  ]
+    if index_dimension.size == 0:
+      # Empty arrays (e.g. np.array([]) or empty pandas indexes) often have
+      # non-integer default dtypes.
+      index_slices.append(_kdi.slice([], _kdi.INT64))
+      continue
+    if _np.ma.is_masked(index_dimension):
+      raise ValueError('Indices must not contain masked values.')
+    if index_dimension.dtype.kind not in ('i', 'u'):
+      raise ValueError(
+          f'Indices must have integer dtype, got {index_dimension.dtype}.'
+      )
+    if _np.any(index_dimension < 0):
+      raise ValueError('Indices must be non-negative.')
+    # Use >= because the resulting dimension size (index + 1) must fit in int64.
+    if _np.any(index_dimension >= _np.iinfo(_np.int64).max):
+      raise ValueError('Indices exceed int64 range.')
+    index_slices.append(_kdi.slice(_arolla.dense_array_int64(index_dimension)))
 
   # Let's make this more efficient when/if necessary.
-  # For now we create a system of nested dicts:
-  # {index_0 -> {index_1 -> {... -> {index_n -> value}}}}
+  # Build a trie of nested dicts mapping each coordinate tuple to its position
+  # in `ds`: {index_0 -> {index_1 -> {... -> {index_n -> pos}}}}.
+  # Storing positions (0..len(ds)-1) rather than values keeps every inserted
+  # entry present, so duplicate coordinates are detected even when `ds` contains
+  # missing values.
   db = _kdi.mutable_bag()
-  dict_schema = ds.get_schema().no_bag()
-  for _ in indices:
-    dict_schema = db.dict_schema(_kdi.INT64, dict_schema)
-  lookup = db.dict(schema=dict_schema)
-  cur_lookup = lookup.repeat(ds.get_size())
+  trie_schema = _kdi.INT64
+  for _ in index_slices:
+    trie_schema = db.dict_schema(_kdi.INT64, trie_schema)
+  trie_root = db.dict(schema=trie_schema)
 
-  for index in indices[:-1]:
-    # This creates some unused dicts as only the last dict assigned to
-    # a particular value will stay, which is fine for now.
-    schema = cur_lookup.get_schema().get_value_schema()
-    cur_lookup[index] = db.dict_like(cur_lookup, schema=schema)  # pyrefly: ignore[unsupported-operation]
-    cur_lookup = cur_lookup[index]  # pyrefly: ignore[bad-index]
-  # Drop the bag to avoid potentially expensive extraction.
-  cur_lookup[indices[-1]] = ds.no_bag()  # pyrefly: ignore[unsupported-operation]
+  trie_row = trie_root.repeat(ds.get_size())
+  for index in index_slices[:-1]:
+    # Assign a fresh child dict per row; for shared keys the last write wins.
+    trie_row[index] = db.dict_like(
+        trie_row, schema=trie_row.get_schema().get_value_schema()
+    )
+    trie_row = trie_row[index]
+  trie_row[index_slices[-1]] = _kdi.range(ds.get_size())
 
-  prefix = lookup
-  for _ in range(len(indices)):
-    num_children = (_kdi.agg_max(prefix.get_keys()) + 1) | 0
-    prefix = prefix.repeat(num_children)
-    prefix = prefix[_kdi.index(prefix)]
-  return prefix.with_bag(ds.get_bag())
+  # Unpack the trie one dimension at a time into a ragged DataSlice of
+  # positions in `ds`, with missing values at unreferenced coordinates.
+  level = trie_root
+  for d in range(len(indices)):
+    # Missing for empty or missing groups.
+    max_key = _kdi.agg_max(level.get_keys())
+    if shape_prefix is not None and d < shape_prefix.rank():
+      # dim_sizes is flat 1D; reshape it to match `level` (shape_prefix[:d]).
+      num_children = _kdi.shapes.dim_sizes(shape_prefix, d).reshape_as(level)
+      if _kdi.any(max_key >= num_children):
+        raise ValueError(
+            f'Index out of bounds at dimension {d} for'
+            f' shape_prefix {shape_prefix}.'
+        )
+    else:
+      num_children = (max_key + 1) | 0
+    level = level[_kdi.range(num_children)]
+
+  # Every coordinate is in [0, num_children) and stored a present position, so
+  # a smaller count means two rows collided and one overwrote the other.
+  positions = level
+  if _kdi.count(positions) != ds.get_size():
+    raise ValueError('Indices must not contain duplicates.')
+
+  return _kdi.take(ds, positions)

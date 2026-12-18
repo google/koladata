@@ -55,7 +55,7 @@ Args:
 Returns:
   list of np arrays representing the DataSlice&#39;s elements indices.</code></pre>
 
-### `kd_ext.npkd.reshape_based_on_indices(ds: DataSlice, indices: list[ndarray]) -> DataSlice` {#kd_ext.npkd.reshape_based_on_indices}
+### `kd_ext.npkd.reshape_based_on_indices(ds: DataSlice, indices: list[ndarray], *, shape_prefix: JaggedShape | None = None) -> DataSlice` {#kd_ext.npkd.reshape_based_on_indices}
 
 <pre class="no-copy"><code class="lang-text no-auto-prettify">Reshapes a DataSlice corresponding to the given indices.
 
@@ -78,6 +78,13 @@ first column of the result;
 - &#39;d&#39;: its coordinates are (2, 1); it will be placed in the third row and
 second column of the result.
 
+With `shape_prefix`, leading dimensions are fixed instead of inferred:
+
+ds: [a, b]
+indices: [[0, 0], [1, 0]]
+shape_prefix: kd.shapes.new(3)
+result: [[b, a], [], []]
+
 The result DataSlice will have the same number of items as the original
 DataSlice. Its dimensionality will be equal to the number of rows in the
 indices.
@@ -85,8 +92,15 @@ indices.
 Args:
   ds: DataSlice to reshape; can only be 1D.
   indices: list of np arrays representing the DataSlice&#39;s indices; it has to
-    be a list of one-dimensional arrays where each row has equal number of
-    elements corresponding to the number of items in the DataSlice.
+    be a list of one-dimensional non-negative integer arrays without duplicate
+    coordinates, where each row has equal number of elements corresponding to
+    the number of items in the DataSlice.
+  shape_prefix: optional JaggedShape fixing the first `shape_prefix.rank()`
+    dimensions of the result (`shape_prefix.rank() &lt;= len(indices)`),
+    preserving trailing empty groups and ragged structure. Any remaining
+    dimensions are inferred from the maximum index plus one (or 0 if empty).
+    Passing a full-rank shape (`shape_prefix.rank() == len(indices)`) fixes
+    every dimension, giving exact shape reconstruction.
 
 Returns:
   DataSlice reshaped based on the given indices.</code></pre>
