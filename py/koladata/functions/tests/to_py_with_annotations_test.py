@@ -73,6 +73,17 @@ class RecursiveWithCustomNew:
     return super().__new__(cls)
 
 
+class _CustomCallMeta(type):
+
+  def __call__(cls, *args, **kwargs):
+    return super().__call__(*args, **kwargs)
+
+
+@dataclasses.dataclass
+class RecursiveWithCustomMeta(metaclass=_CustomCallMeta):
+  itself: RecursiveWithCustomMeta | None = None
+
+
 class ToPyWithAnnotationsTest(absltest.TestCase):
 
   def test_output_class(self):
@@ -189,57 +200,70 @@ class ToPyWithAnnotationsTest(absltest.TestCase):
           obj.b, max_depth=-1, output_class=_py_types.SimpleNamespace
       )
 
-  def test_output_class_with_recursive_obj_fails(self):
+  def test_output_class_with_recursive_obj(self):
     x = fns.new().fork_bag()
     x.itself = x
 
-    with self.assertRaisesRegex(
-        ValueError,
-        'object depth exceeds the output_class depth, which is recursive'
-        ' dataclass or SimpleNamespace.',
-    ):
-      _ = py_conversions.to_py(x, max_depth=-1, output_class=Recursive)
+    converted = py_conversions.to_py(x, max_depth=-1, output_class=Recursive)
+    self.assertIsInstance(converted, Recursive)
+    self.assertIs(converted.itself, converted)
 
     obj = fns.new(a=123, c=fns.list(), d=fns.dict()).fork_bag()
     obj.b = obj
     obj.c.append(obj)
     obj.d['a'] = obj
 
-    with self.assertRaisesRegex(
-        ValueError,
-        'object depth exceeds the output_class depth, which is recursive'
-        ' dataclass or SimpleNamespace.',
-    ):
-      _ = py_conversions.to_py(obj, max_depth=-1, output_class=RecursiveObj)
+    converted_obj = py_conversions.to_py(
+        obj, max_depth=-1, output_class=RecursiveObj
+    )
+    self.assertIsInstance(converted_obj, RecursiveObj)
+    self.assertEqual(converted_obj.a, 123)
+    self.assertIs(converted_obj.b, converted_obj)
+    self.assertIs(converted_obj.c[0], converted_obj)
+    self.assertIs(converted_obj.d['a'], converted_obj)
+
+    # list[RecursiveObj] itself is the cycle back-edge (exercises two-phase
+    # allocation of a typed list).
+    children = fns.list().fork_bag()
+    children.append(fns.new(c=children))
+    res_list_back_edge = py_conversions.to_py(
+        fns.new(c=children), output_class=RecursiveObj
+    )
+    self.assertIsInstance(res_list_back_edge, RecursiveObj)
+    self.assertIs(type(res_list_back_edge.c), list)
+    self.assertIs(res_list_back_edge.c[0].c, res_list_back_edge.c)
 
   def test_output_class_with_recursive_tuple(self):
     node = fns.new(children=fns.list()).fork_bag()
     node.children.append(node)
-    with self.assertRaisesRegex(
-        ValueError,
-        'object depth exceeds the output_class depth, which is recursive'
-        ' dataclass or SimpleNamespace.',
-    ):
-      _ = py_conversions.to_py(node, output_class=NodeWithTuple)
+    res = py_conversions.to_py(node, output_class=NodeWithTuple)
+    self.assertIsInstance(res, NodeWithTuple)
+    self.assertIs(type(res.children), tuple)
+    self.assertIs(res.children[0], res)
 
   def test_output_class_tuple_referenced_from_its_item_fails(self):
+    # A tuple cannot be created before its items, so an item cannot reference
+    # it.
     children = fns.list().fork_bag()
     children.append(fns.new(children=children))
     root = fns.new(children=children)
     with self.assertRaisesRegex(
         ValueError,
-        'object depth exceeds the output_class depth, which is recursive'
-        ' dataclass or SimpleNamespace.',
+        'circular reference is not supported when converting to an immutable '
+        'type',
     ):
       _ = py_conversions.to_py(root, output_class=NodeWithTuple)
 
   def test_output_class_with_custom_new_referencing_itself_fails(self):
+    # An instance of a class with a custom `__new__` cannot be created before
+    # its attributes are converted, so they cannot reference it.
     x = fns.new().fork_bag()
     x.itself = x
     with self.assertRaisesRegex(
         ValueError,
-        'object depth exceeds the output_class depth, which is recursive'
-        ' dataclass or SimpleNamespace.',
+        'circular reference is not supported when converting to an immutable '
+        r'type \(such as tuple\) or a type with a custom __new__ or metaclass '
+        '__call__',
     ):
       _ = py_conversions.to_py(x, output_class=RecursiveWithCustomNew)
     # Without a cycle, the class is supported.
@@ -250,15 +274,43 @@ class ToPyWithAnnotationsTest(absltest.TestCase):
         res, RecursiveWithCustomNew(itself=RecursiveWithCustomNew())
     )
 
+  def test_output_class_with_custom_metaclass_call_referencing_itself_fails(
+      self,
+  ):
+    x = fns.new().fork_bag()
+    x.itself = x
+    with self.assertRaisesRegex(
+        ValueError,
+        'circular reference is not supported when converting to an immutable '
+        r'type \(such as tuple\) or a type with a custom __new__ or metaclass '
+        '__call__',
+    ):
+      _ = py_conversions.to_py(x, output_class=RecursiveWithCustomMeta)
+    res = py_conversions.to_py(
+        fns.new(itself=fns.new()), output_class=RecursiveWithCustomMeta
+    )
+    self.assertEqual(
+        res, RecursiveWithCustomMeta(itself=RecursiveWithCustomMeta())
+    )
+
   def test_output_class_with_recursive_dict_subclass(self):
     node = fns.new(d=fns.dict()).fork_bag()
     node.d['node'] = node
-    with self.assertRaisesRegex(
-        ValueError,
-        'object depth exceeds the output_class depth, which is recursive'
-        ' dataclass or SimpleNamespace.',
-    ):
-      _ = py_conversions.to_py(node, output_class=NodeWithOrderedDict)
+    res = py_conversions.to_py(node, output_class=NodeWithOrderedDict)
+    self.assertIsInstance(res, NodeWithOrderedDict)
+    self.assertIs(type(res.d), collections.OrderedDict)
+    self.assertIs(res.d['node'], res)
+
+    # OrderedDict itself is the cycle back-edge (exercises two-phase allocation
+    # of the dict subclass).
+    d = fns.dict().fork_bag()
+    d['node'] = fns.new(d=d)
+    res_back_edge = py_conversions.to_py(
+        fns.new(d=d), output_class=NodeWithOrderedDict
+    )
+    self.assertIsInstance(res_back_edge, NodeWithOrderedDict)
+    self.assertIs(type(res_back_edge.d), collections.OrderedDict)
+    self.assertIs(res_back_edge.d['node'].d, res_back_edge.d)
 
   def test_output_class_with_recursive_any_field(self):
     @dataclasses.dataclass

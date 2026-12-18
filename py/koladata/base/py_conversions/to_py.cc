@@ -718,24 +718,20 @@ class ToPyVisitor : public internal::AbstractVisitor {
     // now so the child can reference it; the ancestor's `Visit*` will populate
     // it in place.
     ConvertedObjectEntry& entry = converted_object_cache_[object_id];
-    // TODO: Kept for backward compatibility; remove to support
-    // circular references with `output_class`.
-    if (entry.target_class != nullptr && !Py_IsNone(entry.target_class.get())) {
-      return absl::InvalidArgumentError(
-          "object depth exceeds the output_class depth, which is recursive "
-          "dataclass or SimpleNamespace.");
-    }
     if (item.is_list()) {
       ASSIGN_OR_RETURN(entry.obj,
-                       PreallocatePySequence(/*target_class=*/nullptr));
+                       PreallocatePySequence(entry.target_class.get()));
     } else {
       ASSIGN_OR_RETURN(const PyKeyValueFactory* factory,
-                       GetKeyValueFactory(item, /*target_class=*/nullptr));
+                       GetKeyValueFactory(item, entry.target_class.get()));
       ASSIGN_OR_RETURN(entry.obj, factory->Preallocate());
     }
-    // Untyped list/dict/SimpleNamespace factories always support two-phase
-    // allocation.
-    DCHECK(entry.obj != nullptr);
+    if (entry.obj == nullptr) {
+      return absl::InvalidArgumentError(
+          "circular reference is not supported when converting to an immutable "
+          "type (such as tuple) or a type with a custom __new__ or metaclass "
+          "__call__");
+    }
     return PyObjectPtr::NewRef(entry.obj.get());
   }
 
