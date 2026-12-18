@@ -127,36 +127,6 @@ absl::StatusOr<PyObject*> DataClassesUtil::GetPyStr(absl::string_view str) {
       absl::StatusCode::kInternal, "failed to construct a python string");
 }
 
-absl::StatusOr<PyObjectPtr> DataClassesUtil::CreateClassInstanceKwargs(
-    PyObjectPtr absl_nonnull py_class,
-    absl::Span<const absl::string_view> attr_names,
-    absl::Span<const PyObjectPtr absl_nonnull> attr_values) {
-  const size_t attr_names_size = attr_names.size();
-  if (attr_names_size != attr_values.size()) {
-    return absl::InvalidArgumentError(
-        "attr_names and attr_values should have the same size");
-  }
-  std::vector<PyObject*> args(attr_names_size);
-  PyObjectPtr kwnames = PyObjectPtr::Own(PyTuple_New(attr_names_size));
-  if (kwnames == nullptr) {
-    return arolla::python::StatusCausedByPyErr(absl::StatusCode::kInternal,
-                                               "could not create a new tuple");
-  }
-  for (size_t i = 0; i < attr_names.size(); ++i) {
-    ASSIGN_OR_RETURN(PyObject * py_str, GetPyStr(attr_names[i]));
-    PyTuple_SET_ITEM(kwnames.get(), i, Py_NewRef(py_str));
-    args[i] = attr_values[i].get();
-  }
-  PyObjectPtr py_instance = PyObjectPtr::Own(
-      PyObject_Vectorcall(py_class.get(), args.data(), 0, kwnames.get()));
-  if (py_instance == nullptr) {
-    return arolla::python::StatusWithRawPyErr(
-        absl::StatusCode::kInvalidArgument,
-        "could not create a new instance of the class");
-  }
-  return py_instance;
-}
-
 absl::StatusOr<std::vector<PyObject*>> DataClassesUtil::GetDictValues(
     PyObject* py_dict, absl::Span<const absl::string_view> attr_names) {
   std::vector<PyObject*> values;

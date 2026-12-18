@@ -172,22 +172,7 @@ PYBIND11_MODULE(testing_clib, m) {
               res.push_back(py::reinterpret_borrow<py::object>(attr_values[i]));
             }
             return res;
-          })
-      .def("create_class_instance_kwargs",
-           [](DataClassesUtil& self, py::handle py_class,
-              absl::Span<const absl::string_view> attr_names,
-              absl::Span<const py::handle> attr_values) -> py::object {
-             std::vector<arolla::python::PyObjectPtr> attr_values_ptrs;
-             for (const auto& attr_value : attr_values) {
-               attr_values_ptrs.push_back(
-                   arolla::python::PyObjectPtr::NewRef(attr_value.ptr()));
-             }
-             auto res = arolla::python::pybind11_unstatus_or(
-                 self.CreateClassInstanceKwargs(
-                     arolla::python::PyObjectPtr::NewRef(py_class.ptr()),
-                     attr_names, attr_values_ptrs));
-             return py::reinterpret_steal<py::object>(res.release());
-           });
+          });
 }
 }  // namespace
 }  // namespace koladata::python

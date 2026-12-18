@@ -276,7 +276,7 @@ class ToPyWithAnnotationsTest(absltest.TestCase):
     self.assertIs(res.x.items[0], res.x.items)
     self.assertIs(res.x.mapping['self'], res.x.mapping)
 
-  def test_output_class_entity_to_dict_subclass(self):
+  def test_output_class_to_dict_subclass(self):
     init_args = []
     k_t = TypeVar('k_t')
     v_t = TypeVar('v_t')
@@ -287,11 +287,20 @@ class ToPyWithAnnotationsTest(absltest.TestCase):
         init_args.append((args, kwargs))
         super().__init__(*args, **kwargs)
 
-    x = fns.new(a=1, b='x')
-    res = py_conversions.to_py(x, output_class=RecordingDict[str, Any])
+    res = py_conversions.to_py(
+        fns.new(a=1, b='x'), output_class=RecordingDict[str, Any]
+    )
     self.assertIs(type(res), RecordingDict)
     self.assertEqual(res, {'a': 1, 'b': 'x'})
-    self.assertEqual(init_args, [((), {'a': 1, 'b': 'x'})])
+    self.assertEqual(init_args, [(({'a': 1, 'b': 'x'},), {})])
+
+    init_args.clear()
+    res = py_conversions.to_py(
+        fns.dict({1: 'x', 'b': 2}), output_class=RecordingDict[Any, Any]
+    )
+    self.assertIs(type(res), RecordingDict)
+    self.assertEqual(res, {1: 'x', 'b': 2})
+    self.assertEqual(init_args, [(({1: 'x', 'b': 2},), {})])
 
   def test_output_class_mixed_list_and_non_list(self):
     @dataclasses.dataclass

@@ -276,11 +276,6 @@ class DataclassesUtilTest(absltest.TestCase):
     ):
       _ = util.maybe_decay_optional(get_field_type('bad_1'))
 
-  def test_create_class_instance_kwargs(self):
-    util = testing_clib.DataClassesUtil()
-    obj = util.create_class_instance_kwargs(Obj1, ['a', 'b'], [123, 'abc'])
-    self.assertEqual(obj, Obj1(a=123, b='abc'))
-
 
 if __name__ == '__main__':
   absltest.main()

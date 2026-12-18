@@ -28,6 +28,7 @@ cc_library(
     hdrs = ["to_py.h"],
     deps = [
         ":dataclasses_util",
+        ":py_container_factory",
         "//koladata:data_bag",
         "//koladata:data_slice",
         "//koladata/internal:data_bag",

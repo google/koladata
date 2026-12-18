@@ -25,7 +25,6 @@
 #include <string>
 #include <type_traits>
 #include <utility>
-#include <vector>
 
 #include "absl/base/no_destructor.h"
 #include "absl/base/nullability.h"
@@ -57,6 +56,7 @@
 #include "py/arolla/py_utils/py_utils.h"
 #include "py/koladata/base/py_args.h"
 #include "py/koladata/base/py_conversions/dataclasses_util.h"
+#include "py/koladata/base/py_conversions/py_container_factory.h"
 #include "py/koladata/base/to_py_object.h"
 #include "py/koladata/base/wrap_utils.h"
 
@@ -88,18 +88,6 @@ std::string PyObjectTypeName(PyObject* py_obj) {
     return "<unknown>";
   }
   return ((PyTypeObject*)py_obj)->tp_name;
-}
-
-// Creates an empty `types.SimpleNamespace` instance.
-absl::StatusOr<PyObjectPtr> NewSimpleNamespace() {
-  ASSIGN_OR_RETURN(PyObject * simple_namespace_type, GetSimpleNamespaceType());
-  PyObjectPtr py_obj =
-      PyObjectPtr::Own(PyObject_CallNoArgs(simple_namespace_type));
-  if (py_obj == nullptr) {
-    return arolla::python::StatusWithRawPyErr(
-        absl::StatusCode::kInternal, "could not create a new SimpleNamespace");
-  }
-  return py_obj;
 }
 
 // Implementation of the "To Python" visitor.
@@ -161,27 +149,15 @@ class ToPyVisitor : public internal::AbstractVisitor {
     return AbstractVisitor::GetValues(items, schemas);
   }
 
-  // Result of FindAndStoreClass.
-  enum class FindAndStoreClassResult {
-    // The field does not exist in the output class; the subtree should be
-    // pruned (not traversed).
-    kIgnored,
-    // A target class was computed and stored in the cache.
-    kStoredClass,
-    // The field exists in the output class, but is of type `Any` or
-    // unannotated, so the default conversion logic should be used.
-    kUnspecifiedClass,
-  };
-
-  // Computes the target class for `item` that is reached from `from_item` by
-  // `transition_key`. The result is stored in `converted_object_cache_` and
-  // `classes_by_path_`.
-  absl::StatusOr<FindAndStoreClassResult> FindAndStoreClass(
+  // Computes and stores the target class for `item` reached from `from_item`
+  // by `transition_key` when `output_class_descriptor_` is set. Returns false
+  // if the field does not exist in the output class (the subtree is pruned).
+  absl::StatusOr<bool> FindAndStoreClass(
       const DataItem& from_item,
       const std::optional<TransitionKey>& transition_key, const DataItem& item,
       bool skip_class_tracking) {
     if (!output_class_descriptor_.has_value()) {
-      return FindAndStoreClassResult::kUnspecifiedClass;
+      return true;
     }
 
     const ObjectId& object_id = item.value<ObjectId>();
@@ -189,13 +165,11 @@ class ToPyVisitor : public internal::AbstractVisitor {
         transition_key->type == TransitionType::kSliceItem) {
       // Root case; take the output object as is.
       if (skip_class_tracking) {
-        return FindAndStoreClassResult::kUnspecifiedClass;
+        return true;
       }
       converted_object_cache_[object_id].target_class =
           output_class_descriptor_->type;
-      return HasConcreteType(output_class_descriptor_)
-                 ? FindAndStoreClassResult::kStoredClass
-                 : FindAndStoreClassResult::kUnspecifiedClass;
+      return true;
     }
 
     DCHECK_NE(transition_key->type, TransitionType::kDictKey);
@@ -204,32 +178,24 @@ class ToPyVisitor : public internal::AbstractVisitor {
     if (!attr_name.has_value()) {
       // Other transition types (e.g. kSchemaAttributeName, kObjectSchema,
       // kSchema, etc.) do not correspond to attributes in Python dataclasses.
-      // If the class for this object was already computed (e.g. during a
-      // previous previsit before transitioning to object schema), return it.
-      return HasConcreteType(LookupTargetClass(object_id))
-                 ? FindAndStoreClassResult::kStoredClass
-                 : FindAndStoreClassResult::kUnspecifiedClass;
+      return true;
     }
 
-    PyObject* parent_class = LookupTargetClass(from_item.value<ObjectId>());
-    if (parent_class == nullptr) {
-      return absl::InternalError(
-          "item holds an object id, but its class is not found in cache; "
-          "probably, it was not pre-visited");
-    }
+    ASSIGN_OR_RETURN(PyObject * parent_class,
+                     GetCachedTargetClass(from_item.value<ObjectId>()));
 
     ASSIGN_OR_RETURN(
         std::optional<DataClassesUtil::FieldTypeDescriptor> field_type,
         GetChildClass(parent_class, *attr_name));
     if (!field_type.has_value()) {
-      return FindAndStoreClassResult::kIgnored;
+      return false;
     }
     if (skip_class_tracking) {
-      return FindAndStoreClassResult::kUnspecifiedClass;
+      return true;
     }
     ConvertedObjectEntry& entry = converted_object_cache_[object_id];
     if (entry.target_class == nullptr) {
-      entry.target_class = field_type->type;
+      entry.target_class = std::move(field_type->type);
     } else if (entry.target_class.get() != field_type->type.get()) {
       return absl::InternalError(absl::StrFormat(
           "same object is reached with different classes: %s and %s",
@@ -237,9 +203,7 @@ class ToPyVisitor : public internal::AbstractVisitor {
           PyObjectTypeName(field_type->type.get())));
     }
 
-    return HasConcreteType(field_type)
-               ? FindAndStoreClassResult::kStoredClass
-               : FindAndStoreClassResult::kUnspecifiedClass;
+    return true;
   }
 
   // Returns a slice of tokens aligned with `ds`: a missing token skips further
@@ -291,159 +255,50 @@ class ToPyVisitor : public internal::AbstractVisitor {
         });
   }
 
-  absl::Status AddItemsToPyList(const DataItem& list, PyObject* py_list,
-                                const DataSliceImpl& items) {
-    DCHECK(PyList_CheckExact(py_list));
-    ASSIGN_OR_RETURN(
-        std::optional<DataClassesUtil::FieldTypeDescriptor> attr_class,
-        GetCachedChildClass(list, schema::kListItemsSchemaAttr));
-    for (const DataItem& item : items) {
-      ASSIGN_OR_RETURN(PyObjectPtr py_item,
-                       GetConvertedPyObjectOrCreatePrimitive(item, attr_class));
-      if (PyList_Append(py_list, py_item.get()) < 0) {
-        return arolla::python::StatusWithRawPyErr(
-            absl::StatusCode::kInternal, "could not append an item to a list");
-      }
-    }
-    return absl::OkStatus();
-  }
-
   absl::Status VisitList(const DataItem& list, const DataItem& schema,
                          bool is_object_schema,
                          const internal::DataSliceImpl& items) final {
-    // We apply the following logic:
-    // 1. If the list was already created, we only need to add items to it.
-    // 2. Otherwise, we get the class of the list (which can only be `tuple`
-    // or `list`).
-    // Now we create an instance of `output_class(items=...)`. We do it
-    // because we cannot add elements to a tuple, so we cannot create it
-    // during Previsit.
-
-    ObjectId list_id = list.value<ObjectId>();
     RETURN_IF_ERROR(CheckNotAsDataItemObject(list));
-
-    // This part can only happen if output_class_descriptor_ is not provided;
-    // in that case tuples are not supported, only lists, and
-    // they are created in Previsit.
-    if (PyObject* py_list = LookupConvertedPyObject(list_id);
-        py_list != nullptr) {
-      return AddItemsToPyList(list, py_list, items);
-    }
-
-    // Only list[T] or tuple[T] types are expected here.
-    ASSIGN_OR_RETURN(PyObject * result_class, GetCachedClass(list));
-    ASSIGN_OR_RETURN(PyObjectPtr real_result_class,
-                     DecayGenericAlias(result_class));
-
+    const ObjectId list_id = list.value<ObjectId>();
+    PyObject* target_class = LookupTargetClass(list_id);
     ASSIGN_OR_RETURN(
-        std::optional<DataClassesUtil::FieldTypeDescriptor> attr_class,
-        GetChildClass(result_class, schema::kListItemsSchemaAttr));
-    PyObjectPtr result;
-    if (real_result_class.get() == (PyObject*)&PyTuple_Type) {
-      result = PyObjectPtr::Own(PyTuple_New(items.size()));
-    } else {
-      result = PyObjectPtr::Own(PyList_New(items.size()));
+        std::optional<DataClassesUtil::FieldTypeDescriptor> item_class,
+        GetChildClass(target_class, schema::kListItemsSchemaAttr));
+    absl::InlinedVector<PyObjectPtr, 16> py_items;
+    py_items.reserve(items.size());
+    for (const DataItem& item : items) {
+      ASSIGN_OR_RETURN(PyObjectPtr py_item,
+                       GetConvertedPyObjectOrCreatePrimitive(item, item_class));
+      py_items.push_back(std::move(py_item));
     }
-    if (result == nullptr) {
-      return arolla::python::StatusWithRawPyErr(
-          absl::StatusCode::kInternal, "could not create a new list/tuple");
-    }
-    absl::Span<PyObject*> span;
-    arolla::python::PyTuple_AsSpan(result.get(), &span);
-    for (size_t i = 0; i < items.size() && i < span.size(); ++i) {
-      ASSIGN_OR_RETURN(
-          PyObjectPtr py_item,
-          GetConvertedPyObjectOrCreatePrimitive(items[i], attr_class));
-      span[i] = py_item.release();
-    }
-    converted_object_cache_[list_id].obj = std::move(result);
-    return absl::OkStatus();
-  }
-
-  // If the type_or_alias is a generic alias, returns its origin.
-  // Otherwise, returns the type_or_alias itself.
-  absl::StatusOr<PyObjectPtr> DecayGenericAlias(PyObject* type_or_alias) {
-    if (Py_TYPE(type_or_alias) != &Py_GenericAliasType) {
-      return PyObjectPtr::NewRef(type_or_alias);
-    }
-    PyObjectPtr result =
-        PyObjectPtr::Own(PyObject_GetAttrString(type_or_alias, "__origin__"));
-    if (result == nullptr) {
-      return arolla::python::StatusWithRawPyErr(
-          absl::StatusCode::kInternal,
-          "could not get __origin__ from a generic alias");
-    }
-    return result;
-  }
-
-  // Returns true if the result_class is a dict or None, i.e. for this input
-  // a dict will be created.
-  absl::StatusOr<bool> IsDictTargetForDictInput(PyObject* result_class) {
-    if (result_class == nullptr || Py_IsNone(result_class)) {
-      return true;
-    }
-
-    PyObject* target_class = result_class;
-    ASSIGN_OR_RETURN(PyObjectPtr decayed_class,
-                     DecayGenericAlias(result_class));
-    target_class = decayed_class.get();
-    DCHECK(target_class != nullptr);
-    // This is intercepted at the beginning of this function.
-    DCHECK(!Py_IsNone(target_class));
-
-    return (PyType_Check(target_class) &&
-            PyType_HasFeature(reinterpret_cast<PyTypeObject*>(target_class),
-                              Py_TPFLAGS_DICT_SUBCLASS));
+    return BuildPySequence(converted_object_cache_[list_id].obj, target_class,
+                           py_items);
   }
 
   absl::Status VisitDict(const DataItem& dict, const DataItem& schema,
                          bool is_object_schema, const DataSliceImpl& keys,
                          const DataSliceImpl& values) final {
-    ObjectId dict_id = dict.value<ObjectId>();
     RETURN_IF_ERROR(CheckNotAsDataItemObject(dict));
 
-    PyObject* result_class = nullptr;
-    if (output_class_descriptor_.has_value()) {
-      ASSIGN_OR_RETURN(result_class,
-                       GetCachedClass(dict, /*return_none_if_not_found=*/true));
-    }
+    const ObjectId dict_id = dict.value<ObjectId>();
+    PyObject* target_class = LookupTargetClass(dict_id);
 
-    // In case of output_class_descriptor_ is provided, these will fail
-    // if the class for this dict is not a dict. If it is a SimpleNamespace
-    // or a Dataclass, std::nullopt will be returned and not used.
+    // Called before branching on `requires_string_keys()` so unsupported
+    // `target_class` values (e.g. `list[int]`) are rejected even for empty
+    // dicts.
     ASSIGN_OR_RETURN(
         std::optional<DataClassesUtil::FieldTypeDescriptor> dict_keys_class,
-        GetChildClass(result_class, schema::kDictKeysSchemaAttr));
-    ASSIGN_OR_RETURN(
-        std::optional<DataClassesUtil::FieldTypeDescriptor> dict_values_class,
-        GetChildClass(result_class, schema::kDictValuesSchemaAttr));
+        GetChildClass(target_class, schema::kDictKeysSchemaAttr));
 
     DCHECK_EQ(keys.size(), values.size());
 
-    ASSIGN_OR_RETURN(bool is_dict_target,
-                     IsDictTargetForDictInput(result_class));
+    ASSIGN_OR_RETURN(const PyKeyValueFactory* factory,
+                     GetKeyValueFactory(dict, target_class));
 
-    // If the target is a dict, we set the items in the dict.
-    if (is_dict_target) {
-      // If the dict was not created yet, we create it. The reference stays
-      // valid, because no entries are added to `converted_object_cache_` below.
-      PyObjectPtr& result = converted_object_cache_[dict_id].obj;
-      if (result == nullptr) {
-        if (result_class == nullptr || result_class == Py_None) {
-          result = PyObjectPtr::Own(PyDict_New());
-        } else {
-          result = PyObjectPtr::Own(PyObject_CallNoArgs(result_class));
-        }
-        if (result == nullptr) {
-          return arolla::python::StatusWithRawPyErr(
-              absl::StatusCode::kInternal, "could not create a new dict");
-        }
-      }
-      if (!PyDict_Check(result.get())) {
-        return arolla::python::StatusWithRawPyErr(
-            absl::StatusCode::kInternal, "output class class is not a dict");
-      }
-
+    if (!factory->requires_string_keys()) {
+      ASSIGN_OR_RETURN(
+          std::optional<DataClassesUtil::FieldTypeDescriptor> dict_values_class,
+          GetChildClass(target_class, schema::kDictValuesSchemaAttr));
       // DType keys under OBJECT schema are filtered out before PrevisitSlice,
       // so reject them here (checking IsAllMissing handles SubSlice retaining
       // empty variant arrays from sibling dicts in the same batch).
@@ -457,6 +312,12 @@ class ToPyVisitor : public internal::AbstractVisitor {
         return absl::OkStatus();
       }));
 
+      absl::InlinedVector<PyObjectPtr, 16> py_keys_owned;
+      py_keys_owned.reserve(keys.size());
+      absl::InlinedVector<PyObject*, 16> py_keys;
+      py_keys.reserve(keys.size());
+      absl::InlinedVector<PyObjectPtr, 16> py_values;
+      py_values.reserve(keys.size());
       for (size_t item_i = 0; item_i < keys.size(); ++item_i) {
         ASSIGN_OR_RETURN(PyObjectPtr py_key,
                          GetConvertedPyObjectOrCreatePrimitive(
@@ -464,17 +325,18 @@ class ToPyVisitor : public internal::AbstractVisitor {
         ASSIGN_OR_RETURN(PyObjectPtr py_value,
                          GetConvertedPyObjectOrCreatePrimitive(
                              values[item_i], dict_values_class));
-        if (PyDict_SetItem(result.get(), py_key.get(), py_value.get()) < 0) {
-          return arolla::python::StatusWithRawPyErr(
-              absl::StatusCode::kInternal, "could not set an item in a dict");
-        }
+        py_keys.push_back(py_key.get());
+        py_keys_owned.push_back(std::move(py_key));
+        py_values.push_back(std::move(py_value));
       }
-      return absl::OkStatus();
+      return factory->Build(converted_object_cache_[dict_id].obj, py_keys,
+                            py_values);
     }
-    // The target is a dataclass or a SimpleNamespace, call VisitObjectImpl.
+    // Keys are passed as attributes/kwargs (e.g. dataclass or SimpleNamespace);
+    // delegate to VisitObjectImpl.
     DCHECK(output_class_descriptor_.has_value());
-    std::vector<absl::string_view> attr_names(keys.size());
-    std::vector<DataItem> attr_values(keys.size());
+    absl::InlinedVector<absl::string_view, 16> attr_names(keys.size());
+    absl::InlinedVector<DataItem, 16> attr_values(keys.size());
     if (keys.size() > 0) {
       // Locate the Text array via VisitValues instead of values<Text>(), since
       // SubSlice can retain empty variant arrays from sibling dicts in the same
@@ -495,47 +357,7 @@ class ToPyVisitor : public internal::AbstractVisitor {
         attr_values[i] = values[i];
       }
     }
-    return VisitObjectImpl(dict, schema, is_object_schema, attr_names,
-                           attr_values);
-  }
-
-  // Sets the attributes of the given Python object in sorted order.
-  absl::Status SetObjectAttributes(
-      PyObject* object, absl::Span<const absl::string_view> attr_names,
-      absl::Span<const DataItem> attr_values) {
-    DCHECK_EQ(attr_names.size(), attr_values.size());
-    // Use inline storage for typical entities (<= 16 attrs) to avoid a
-    // per-entity heap allocation during sorting.
-    absl::InlinedVector<size_t, 16> indices(attr_names.size());
-    std::iota(indices.begin(), indices.end(), 0);
-    std::sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
-      return attr_names[a] < attr_names[b];
-    });
-    for (size_t i : indices) {
-      ASSIGN_OR_RETURN(
-          PyObjectPtr py_value,
-          GetConvertedPyObjectOrCreatePrimitive(attr_values[i], std::nullopt));
-      ASSIGN_OR_RETURN(PyObject * attr_name_py,
-                       dataclasses_util_.GetPyStr(attr_names[i]));
-      if (PyObject_SetAttr(object, attr_name_py, py_value.get()) < 0) {
-        return arolla::python::StatusWithRawPyErr(
-            absl::StatusCode::kInternal, "could not set object attribute");
-      }
-    }
-    return absl::OkStatus();
-  }
-
-  // Returns the class of the child `child_name` of the class stored for the
-  // given `item` (see `GetChildClass`).
-  // If the output_class_descriptor_ is not provided, returns nullopt.
-  absl::StatusOr<std::optional<DataClassesUtil::FieldTypeDescriptor>>
-  GetCachedChildClass(const DataItem& item, absl::string_view child_name) {
-    if (!output_class_descriptor_.has_value()) {
-      return std::nullopt;
-    }
-    ASSIGN_OR_RETURN(PyObject * parent_class,
-                     GetCachedClass(item, /*return_none_if_not_found=*/true));
-    return GetChildClass(parent_class, child_name);
+    return VisitObjectImpl(dict, attr_names, attr_values);
   }
 
   // Returns the class of the child `child_name` of the Python class
@@ -582,70 +404,81 @@ class ToPyVisitor : public internal::AbstractVisitor {
           "the DataBag does not contain the full schema",
           object, item_kind, schema));
     }
-    return VisitObjectImpl(object, schema, is_object_schema, attr_names,
-                           attr_values);
+    return VisitObjectImpl(object, attr_names, attr_values);
   }
 
-  absl::Status VisitObjectImpl(const DataItem& object, const DataItem& schema,
-                               bool is_object_schema,
+  absl::Status VisitObjectImpl(const DataItem& object,
                                absl::Span<const absl::string_view> attr_names,
                                absl::Span<const DataItem> attr_values) {
     DCHECK_EQ(attr_names.size(), attr_values.size());
 
     arolla::python::YieldPyGIL();
-    if (obj_as_dict_) {
-      return CreateDictFromObject(object, schema, is_object_schema, attr_names,
-                                  attr_values);
-    }
+    const ObjectId object_id = object.value<ObjectId>();
+    PyObject* target_class = LookupTargetClass(object_id);
+    ASSIGN_OR_RETURN(const PyKeyValueFactory* factory,
+                     GetKeyValueFactory(object, target_class));
 
-    ObjectId object_id = object.value<ObjectId>();
-    if (PyObject* result = LookupConvertedPyObject(object_id);
-        result != nullptr) {
-      // Object was already converted, just set the attributes.
-      return SetObjectAttributes(result, attr_names, attr_values);
-    }
-    DCHECK(output_class_descriptor_.has_value());
-    ASSIGN_OR_RETURN(PyObject * result_class, GetCachedClass(object));
-    DCHECK(result_class != nullptr);
+    absl::InlinedVector<PyObject*, 16> py_names;
+    py_names.reserve(attr_names.size());
+    absl::InlinedVector<PyObjectPtr, 16> py_values;
+    py_values.reserve(attr_names.size());
+    auto add_attr = [&](absl::string_view attr_name,
+                        PyObjectPtr py_value) -> absl::Status {
+      ASSIGN_OR_RETURN(PyObject * py_name,
+                       dataclasses_util_.GetPyStr(attr_name));
+      py_names.push_back(py_name);
+      py_values.push_back(std::move(py_value));
+      return absl::OkStatus();
+    };
 
-    std::vector<absl::string_view> attr_names_vec;
-    attr_names_vec.reserve(attr_names.size());
-    std::vector<PyObjectPtr> attr_values_vec;
-    attr_values_vec.reserve(attr_names.size());
-    for (size_t i = 0; i < attr_names.size(); ++i) {
-      absl::string_view attr_name = attr_names[i];
-      const DataItem& attr_value = attr_values[i];
-
-      ASSIGN_OR_RETURN(
-          std::optional<DataClassesUtil::FieldTypeDescriptor> attr_class,
-          GetChildClass(result_class, attr_name));
-      if (!attr_class.has_value()) {
-        continue;  // no field with this name in the class
-      }
-      if (!attr_value.has_value()) {
-        if (!attr_class->is_optional) {
-          return absl::InvalidArgumentError(absl::StrFormat(
-              "field cannot have missing values: %s", attr_name));
-        } else {
-          attr_names_vec.emplace_back(attr_name);
-          attr_values_vec.emplace_back(PyObjectPtr::NewRef(Py_None));
+    const bool has_concrete_type =
+        target_class != nullptr && !Py_IsNone(target_class);
+    if (!has_concrete_type) {
+      // Sort attribute names to ensure deterministic order.
+      // TODO: Sort attribute names for concrete output classes
+      // (e.g. SimpleNamespace) as well.
+      absl::InlinedVector<size_t, 16> indices(attr_names.size());
+      std::iota(indices.begin(), indices.end(), 0);
+      std::sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
+        return attr_names[a] < attr_names[b];
+      });
+      for (size_t i : indices) {
+        if (obj_as_dict_ && !include_missing_attrs_ &&
+            !attr_values[i].has_value()) {
           continue;
         }
+        ASSIGN_OR_RETURN(PyObjectPtr py_value,
+                         GetConvertedPyObjectOrCreatePrimitive(attr_values[i],
+                                                               std::nullopt));
+        RETURN_IF_ERROR(add_attr(attr_names[i], std::move(py_value)));
       }
-      ASSIGN_OR_RETURN(PyObjectPtr py_value,
-                       GetConvertedPyObjectOrCreatePrimitive(
-                           attr_value, std::move(attr_class)));
-      attr_names_vec.push_back(attr_name);
-      attr_values_vec.push_back(std::move(py_value));
+    } else {
+      for (size_t i = 0; i < attr_names.size(); ++i) {
+        absl::string_view attr_name = attr_names[i];
+        const DataItem& attr_value = attr_values[i];
+
+        ASSIGN_OR_RETURN(
+            std::optional<DataClassesUtil::FieldTypeDescriptor> attr_class,
+            GetChildClass(target_class, attr_name));
+        if (!attr_class.has_value()) {
+          continue;  // no field with this name in the class
+        }
+        if (!attr_value.has_value()) {
+          if (!attr_class->is_optional) {
+            return absl::InvalidArgumentError(absl::StrFormat(
+                "field cannot have missing values: %s", attr_name));
+          }
+          RETURN_IF_ERROR(add_attr(attr_name, PyObjectPtr::NewRef(Py_None)));
+          continue;
+        }
+        ASSIGN_OR_RETURN(PyObjectPtr py_value,
+                         GetConvertedPyObjectOrCreatePrimitive(
+                             attr_value, std::move(attr_class)));
+        RETURN_IF_ERROR(add_attr(attr_name, std::move(py_value)));
+      }
     }
-
-    ASSIGN_OR_RETURN(PyObjectPtr py_obj,
-                     dataclasses_util_.CreateClassInstanceKwargs(
-                         PyObjectPtr::NewRef(result_class), attr_names_vec,
-                         attr_values_vec));
-    converted_object_cache_[object_id].obj = std::move(py_obj);
-
-    return absl::OkStatus();
+    return factory->Build(converted_object_cache_[object_id].obj, py_names,
+                          py_values);
   }
 
   absl::Status VisitSchema(const DataItem& item, const DataItem& schema,
@@ -697,11 +530,13 @@ class ToPyVisitor : public internal::AbstractVisitor {
         // Non-data transition (e.g. schema metadata); not converted in Visit*.
         return absl::OkStatus();
       }
-      ASSIGN_OR_RETURN(PyObject * parent_class, GetCachedClass(parent_token));
-      if (transition_key->type == TransitionType::kDictKey) {
-        ASSIGN_OR_RETURN(bool is_dict_target,
-                         IsDictTargetForDictInput(parent_class));
-        if (!is_dict_target) {
+      ASSIGN_OR_RETURN(PyObject * parent_class,
+                       GetCachedTargetClass(parent_token.value<ObjectId>()));
+      if (transition_key->type == TransitionType::kDictKey &&
+          !Py_IsNone(parent_class)) {
+        ASSIGN_OR_RETURN(const PyKeyValueFactory* parent_factory,
+                         GetOrCreateTargetClassFactory(parent_class));
+        if (parent_factory->requires_string_keys()) {
           // Defer to VisitDict's non-string-key error for dataclass target.
           return absl::OkStatus();
         }
@@ -748,18 +583,42 @@ class ToPyVisitor : public internal::AbstractVisitor {
     return absl::OkStatus();
   }
 
-  // Pre-visiting Entities in order to decide whether we need to create a
-  // `dataclass` or keep it as an Entity. The same for `dict` and `list`.
-  // Traverser's visits are post-order, so there can be an issue that in case
-  // of self references it first encounters an entity with no attributes and
-  // then encounters it again with some attributes (cycle in
-  // Koda structure). See `test_self_reference_...`.
-  //
-  // During pre-visits, these dataclasses are created and during visits, we
-  // have a cache hit and just populate the attributes. Alternatively, when
-  // populating object attributes in `VisitObject`, `VisitDict` and
-  // `VisitList`, we could check that it is an entity and if so, query its
-  // attributes.
+  // Returns the cached factory for a concrete non-list `target_class`,
+  // creating and caching it if needed.
+  absl::StatusOr<const PyKeyValueFactory* absl_nonnull>
+  GetOrCreateTargetClassFactory(PyObject* absl_nonnull target_class) {
+    auto [it, inserted] = factory_by_target_class_.try_emplace(target_class);
+    if (inserted) {
+      ASSIGN_OR_RETURN(it->second,
+                       PyKeyValueFactory::ForTargetClass(target_class));
+    }
+    return it->second.get();
+  }
+
+  // Returns the factory for converting a non-list `item` (dict or entity).
+  absl::StatusOr<const PyKeyValueFactory* absl_nonnull> GetKeyValueFactory(
+      const DataItem& item, PyObject* absl_nullable target_class) {
+    if (target_class != nullptr && !Py_IsNone(target_class)) {
+      return GetOrCreateTargetClassFactory(target_class);
+    }
+    if (item.is_dict()) {
+      return PyKeyValueFactory::Dict();
+    }
+    if (!item.is_entity()) {
+      return absl::InternalError(
+          "expected an entity or dict when creating a factory");
+    }
+    if (obj_as_dict_) {
+      return PyKeyValueFactory::Dict();
+    }
+    return PyKeyValueFactory::SimpleNamespace();
+  }
+
+  // Tracks `output_class` target classes, caches unconverted leaves
+  // (`max_depth` and `__to_py_as_data_item__`), and validates schema conflicts
+  // before children are traversed. Containers themselves are not allocated here
+  // — they are constructed in `Visit*` (or lazily in
+  // `GetConvertedPyObjectOrCreatePrimitive` on cycle back-edges).
   //
   // Returns false if the item should not be converted. Visit* methods will
   // not be called for this item. And the item would not be traversed further.
@@ -777,9 +636,10 @@ class ToPyVisitor : public internal::AbstractVisitor {
         objects_not_to_convert_.contains(object_id);
     const bool skip_class_tracking = should_not_be_converted || as_data_item ||
                                      IsAsDataItemObject(object_id);
-    ASSIGN_OR_RETURN(auto result, FindAndStoreClass(from_item, transition_key,
-                                                    item, skip_class_tracking));
-    if (result == FindAndStoreClassResult::kIgnored) {
+    ASSIGN_OR_RETURN(bool should_traverse,
+                     FindAndStoreClass(from_item, transition_key, item,
+                                       skip_class_tracking));
+    if (!should_traverse) {
       return false;
     }
 
@@ -792,17 +652,11 @@ class ToPyVisitor : public internal::AbstractVisitor {
     if (as_data_item) {
       ConvertedObjectEntry& entry = converted_object_cache_[object_id];
       if (entry.obj != nullptr) {
-        if (!arolla::python::IsPyQValueInstance(entry.obj.get()) ||
-            UnsafeDataSliceRef(entry.obj.get()).GetSchemaImpl() != schema) {
+        DCHECK(arolla::python::IsPyQValueInstance(entry.obj.get()));
+        if (UnsafeDataSliceRef(entry.obj.get()).GetSchemaImpl() != schema) {
           return MultipleSchemasError(item);
         }
         return false;
-      }
-      const bool from_object_schema =
-          transition_key.has_value() &&
-          transition_key->type == TransitionType::kObjectSchema;
-      if (entry.target_class != nullptr && !from_object_schema) {
-        return MultipleSchemasError(item);
       }
       RETURN_IF_ERROR(CacheLeafDataItem(item, schema, db_, entry.obj));
       has_as_data_item_objects_ = true;
@@ -811,42 +665,9 @@ class ToPyVisitor : public internal::AbstractVisitor {
     // ITEMID slices return early in PrevisitSlice, and PrevisitObjectSchemas
     // only passes concrete object schemas (never kItemId).
     DCHECK(!schema.is_itemid_schema());
-    if (!schema.is_struct_schema()) {
-      return true;
+    if (schema.is_struct_schema()) {
+      RETURN_IF_ERROR(CheckNotAsDataItemObject(item));
     }
-    RETURN_IF_ERROR(CheckNotAsDataItemObject(item));
-    if (result == FindAndStoreClassResult::kStoredClass) {
-      return true;
-    }
-
-    ConvertedObjectEntry& entry = converted_object_cache_[object_id];
-    if (entry.obj != nullptr) {
-      return true;
-    }
-
-    if (!obj_as_dict_ && item.is_entity()) {
-      ASSIGN_OR_RETURN(entry.obj, NewSimpleNamespace());
-      return true;
-    }
-    if (item.is_dict() || (obj_as_dict_ && item.is_entity())) {
-      PyObjectPtr dict = PyObjectPtr::Own(PyDict_New());
-      if (dict == nullptr) {
-        return arolla::python::StatusWithRawPyErr(
-            absl::StatusCode::kInternal, "could not create a new dict");
-      }
-      entry.obj = std::move(dict);
-      return true;
-    }
-    if (item.is_list()) {
-      PyObjectPtr list = PyObjectPtr::Own(PyList_New(0));
-      if (list == nullptr) {
-        return arolla::python::StatusWithRawPyErr(
-            absl::StatusCode::kInternal, "could not create a new list");
-      }
-      entry.obj = std::move(list);
-      return true;
-    }
-
     return true;
   }
 
@@ -857,104 +678,65 @@ class ToPyVisitor : public internal::AbstractVisitor {
   }
 
   PyObject* absl_nullable LookupTargetClass(const ObjectId& object_id) const {
+    if (!output_class_descriptor_.has_value()) {
+      return nullptr;
+    }
     const auto it = converted_object_cache_.find(object_id);
     return it != converted_object_cache_.end() ? it->second.target_class.get()
                                                : nullptr;
   }
 
-  // Returns a converted Python object for the given `item`.
-  // Returns an error if the `item` does not hold ObjectId.
-  // If the object is not found in the converted object cache, returns an error.
-  absl::StatusOr<PyObjectPtr> GetConvertedPyObject(const DataItem& item) {
-    DCHECK(item.holds_value<ObjectId>());
-    if (PyObject* obj = LookupConvertedPyObject(item.value<ObjectId>());
-        obj != nullptr) {
-      return PyObjectPtr::NewRef(obj);
+  absl::StatusOr<PyObject* absl_nonnull> GetCachedTargetClass(
+      const ObjectId& object_id) const {
+    PyObject* target_class = LookupTargetClass(object_id);
+    if (target_class == nullptr) {
+      return absl::InternalError(
+          "item holds an object id, but its class is not found in cache; "
+          "probably, it was not pre-visited");
     }
-    if (item.is_schema()) {
-      return absl::InvalidArgumentError(kSchemaNotSupportedError);
-    }
-
-    return absl::InvalidArgumentError(
-        "object depth exceeds the output_class depth, which is recursive "
-        "dataclass or SimpleNamespace.");
+    return target_class;
   }
 
-  // Returns a converted Python class for the given `item`.
-  // Returns an error if the `item` does not hold ObjectId.
-  // If the class cannot be found in the cache:
-  // - returns an error, unless `return_none_if_not_found` is set to true, in
-  // which case it returns None.
-  absl::StatusOr<PyObject*> GetCachedClass(
-      const DataItem& item, bool return_none_if_not_found = false) {
-    if (!item.holds_value<ObjectId>()) {
-      return absl::InternalError(
-          "GetCachedClass is called, but item does not hold ObjectId");
-    }
-    if (!output_class_descriptor_.has_value()) {
-      return absl::InternalError(
-          "GetCachedClass is called, but output_class is not provided");
-    }
-    if (PyObject* target_class = LookupTargetClass(item.value<ObjectId>());
-        target_class != nullptr) {
-      return target_class;
-    }
-    if (item.is_schema()) {
-      return absl::InvalidArgumentError(kSchemaNotSupportedError);
-    }
-    if (return_none_if_not_found) {
-      return Py_None;
-    }
-    return absl::InternalError(
-        "item holds an object id, but its class is not found in cache; "
-        "probably, it was not pre-visited");
-  }
-
-  // If the given `item` holds ObjectId, returns a cached Python object for
-  // the item (or an error if the object is not found in the converted object
-  // cache). Otherwise, returns a new Python primitive for it.
+  // If `item` holds an ObjectId, returns its cached Python object — lazily
+  // allocating an empty container on cycle back-edges if it has not been
+  // visited yet. Otherwise, returns a new Python primitive for it.
   absl::StatusOr<PyObjectPtr> GetConvertedPyObjectOrCreatePrimitive(
       const DataItem& item,
       const std::optional<DataClassesUtil::FieldTypeDescriptor>& field_type) {
     if (!item.holds_value<ObjectId>()) {
       return PyObjectFromDataItem(item, DataItem(), db_, field_type);
     }
-    return GetConvertedPyObject(item);
-  }
-
-  absl::Status CreateDictFromObject(
-      const DataItem& object, const DataItem& schema, bool is_object_schema,
-      absl::Span<const absl::string_view> attr_names,
-      absl::Span<const DataItem> attr_values) {
-    ASSIGN_OR_RETURN(PyObjectPtr result, GetConvertedPyObject(object));
-
-    // Sort the attribute names to ensure that the order is deterministic.
-    std::vector<absl::string_view> attr_names_vec(attr_names.begin(),
-                                                  attr_names.end());
-    absl::flat_hash_map<absl::string_view, size_t> attr_name_to_index;
-    attr_name_to_index.reserve(attr_names.size());
-    for (size_t i = 0; i < attr_names.size(); ++i) {
-      attr_name_to_index[attr_names[i]] = i;
+    const ObjectId object_id = item.value<ObjectId>();
+    if (PyObject* obj = LookupConvertedPyObject(object_id); obj != nullptr) {
+      return PyObjectPtr::NewRef(obj);
     }
-    // Sort the attribute names to ensure that the keys order in the Python
-    // dict is deterministic.
-    std::sort(attr_names_vec.begin(), attr_names_vec.end());
-
-    for (const absl::string_view& attr_name_str : attr_names_vec) {
-      const size_t attr_index = attr_name_to_index[attr_name_str];
-      ASSIGN_OR_RETURN(PyObject * attr_name_py,
-                       dataclasses_util_.GetPyStr(attr_name_str));
-      ASSIGN_OR_RETURN(PyObjectPtr py_value,
-                       GetConvertedPyObjectOrCreatePrimitive(
-                           attr_values[attr_index], std::nullopt));
-      if (py_value.get() != Py_None || include_missing_attrs_) {
-        if (PyDict_SetItem(result.get(), attr_name_py, py_value.get()) < 0) {
-          return arolla::python::StatusWithRawPyErr(
-              absl::StatusCode::kInternal, "could not set an item in a dict");
-        }
-      }
+    if (item.is_schema()) {
+      return absl::InvalidArgumentError(kSchemaNotSupportedError);
     }
-    return absl::OkStatus();
+    // Not yet visited: this is a circular reference back-edge (or direct
+    // self-reference) to an ancestor container. Pre-allocate an empty container
+    // now so the child can reference it; the ancestor's `Visit*` will populate
+    // it in place.
+    ConvertedObjectEntry& entry = converted_object_cache_[object_id];
+    // TODO: Kept for backward compatibility; remove to support
+    // circular references with `output_class`.
+    if (entry.target_class != nullptr && !Py_IsNone(entry.target_class.get())) {
+      return absl::InvalidArgumentError(
+          "object depth exceeds the output_class depth, which is recursive "
+          "dataclass or SimpleNamespace.");
+    }
+    if (item.is_list()) {
+      ASSIGN_OR_RETURN(entry.obj,
+                       PreallocatePySequence(/*target_class=*/nullptr));
+    } else {
+      ASSIGN_OR_RETURN(const PyKeyValueFactory* factory,
+                       GetKeyValueFactory(item, /*target_class=*/nullptr));
+      ASSIGN_OR_RETURN(entry.obj, factory->Preallocate());
+    }
+    // Untyped list/dict/SimpleNamespace factories always support two-phase
+    // allocation.
+    DCHECK(entry.obj != nullptr);
+    return PyObjectPtr::NewRef(entry.obj.get());
   }
 
   static absl::Status MultipleSchemasError(const DataItem& item) {
@@ -1010,6 +792,13 @@ class ToPyVisitor : public internal::AbstractVisitor {
   // `entry.obj != nullptr` rather than key presence in
   // `converted_object_cache_`.
   struct ConvertedObjectEntry {
+    // The converted Python object for this ObjectId:
+    //  - Populated during pre-visit (`PrevisitItem` / `PrevisitItemIdSlice`)
+    //    for leaf pass-throughs (`objects_not_to_convert_`,
+    //    `__to_py_as_data_item__`, and `ITEMID`).
+    //  - Otherwise constructed during `Visit*` (or lazily via `Preallocate()`
+    //    in `GetConvertedPyObjectOrCreatePrimitive` on circular reference
+    //    back-edges, then populated in place by `Visit*`).
     arolla::python::PyObjectPtr absl_nullable obj;
     // Target Python class resolved from `output_class` during
     // `FindAndStoreClass` (`Py_None` for `Any` or unannotated fields, or null
@@ -1022,6 +811,10 @@ class ToPyVisitor : public internal::AbstractVisitor {
   absl::flat_hash_map<ObjectId, ObjectId> itemid_to_token_;
   absl::flat_hash_map<ObjectId, bool> as_data_item_schema_cache_;
 
+  // Factories for non-list target classes. Keys are borrowed references kept
+  // alive by `converted_object_cache_`.
+  absl::flat_hash_map<PyObject*, std::unique_ptr<PyKeyValueFactory>>
+      factory_by_target_class_;
   // Cache for Python classes that are accessed by path.
   // It is used to avoid looking up the same path multiple times for the same
   // Python class.
