@@ -19,7 +19,7 @@
 
 #include "absl/log/check.h"
 #include "absl/status/status.h"
-#include "arolla/util/status_macros_backport.h"
+#include "absl/status/status_macros.h"
 #include "arolla/dense_array/dense_array.h"
 #include "arolla/qexpr/eval_context.h"
 #include "arolla/qexpr/operators/dense_array/logic_ops.h"

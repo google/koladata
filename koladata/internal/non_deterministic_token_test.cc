@@ -15,6 +15,7 @@
 #include "koladata/internal/non_deterministic_token.h"
 
 #include "gtest/gtest.h"
+#include "arolla/util/status_macros_backport.h"
 #include "arolla/util/fingerprint.h"
 
 namespace koladata::internal {

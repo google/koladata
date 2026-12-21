@@ -39,7 +39,7 @@
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
-#include "arolla/util/status_macros_backport.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
@@ -746,7 +746,7 @@ class DataBagImpl : public arolla::RefcountedBase {
   // reused.
   void AssignToDataBag() {
     if (is_assigned_) {
-      LOG(FATAL) << "attempting to re-use DataBagImpl that is already used in "
+      LOG(DFATAL) << "attempting to re-use DataBagImpl that is already used in "
                      "another DataBag; DataBagImpl can only belong to one "
                      "DataBag at a time";
     }

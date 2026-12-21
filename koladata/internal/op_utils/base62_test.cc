@@ -15,6 +15,7 @@
 #include "koladata/internal/op_utils/base62.h"
 
 #include "gtest/gtest.h"
+#include "arolla/util/status_macros_backport.h"
 #include "absl/numeric/int128.h"
 #include "arolla/util/text.h"
 

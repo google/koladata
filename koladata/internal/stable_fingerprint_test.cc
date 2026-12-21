@@ -20,6 +20,7 @@
 #include <utility>
 
 #include "gtest/gtest.h"
+#include "arolla/util/status_macros_backport.h"
 #include "absl/container/flat_hash_set.h"
 #include "arolla/util/fingerprint.h"
 #include "arolla/util/meta.h"

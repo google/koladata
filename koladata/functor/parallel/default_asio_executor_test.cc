@@ -17,6 +17,7 @@
 #include <memory>
 
 #include "gtest/gtest.h"
+#include "arolla/util/status_macros_backport.h"
 #include "absl/synchronization/barrier.h"
 #include "koladata/functor/parallel/executor.h"
 

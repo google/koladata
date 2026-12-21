@@ -64,6 +64,7 @@ cc_library(
     deps = [
         ":iterable_qtype",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/types:span",
@@ -71,7 +72,6 @@ cc_library(
         "@com_google_arolla//arolla/expr/operators:bootstrap",
         "@com_google_arolla//arolla/qtype",
         "@com_google_arolla//arolla/util",
-        "@com_google_arolla//arolla/util:status_backport",
     ],
 )
 
@@ -81,11 +81,11 @@ cc_library(
     deps = [
         ":expr_operators",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_arolla//arolla/expr",
         "@com_google_arolla//arolla/util",
-        "@com_google_arolla//arolla/util:status_backport",
     ],
     alwayslink = 1,
 )
@@ -100,6 +100,7 @@ cc_library(
         "//koladata/internal/op_utils:qexpr",
         "//koladata/operators:lib",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
@@ -108,7 +109,6 @@ cc_library(
         "@com_google_arolla//arolla/qexpr",
         "@com_google_arolla//arolla/qtype",
         "@com_google_arolla//arolla/sequence",
-        "@com_google_arolla//arolla/util:status_backport",
     ],
 )
 
@@ -124,13 +124,13 @@ cc_library(
         "//koladata/internal/op_utils:qexpr",
         "//koladata/operators:lib",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/types:span",
         "@com_google_arolla//arolla/memory",
         "@com_google_arolla//arolla/qexpr",
         "@com_google_arolla//arolla/qtype",
         "@com_google_arolla//arolla/sequence",
-        "@com_google_arolla//arolla/util:status_backport",
     ],
 )
 
@@ -141,6 +141,7 @@ cc_test(
         ":iterable_qtype",
         "@com_google_arolla//arolla/qtype",
         "@com_google_arolla//arolla/sequence",
+        "@com_google_arolla//arolla/util:status_backport",
         "@com_google_arolla//arolla/util/testing",
         "@com_google_googletest//:gtest_main",
     ],

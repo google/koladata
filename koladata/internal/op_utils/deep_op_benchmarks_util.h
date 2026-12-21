@@ -27,6 +27,7 @@
 
 #include "benchmark/benchmark.h"
 #include "gmock/gmock.h"
+#include "arolla/util/status_macros_backport.h"
 #include "absl/log/check.h"
 #include "absl/random/distributions.h"
 #include "absl/random/random.h"

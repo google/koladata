@@ -15,7 +15,7 @@
 #ifndef KOLADATA_OPERATORS_ASSERTION_H_
 #define KOLADATA_OPERATORS_ASSERTION_H_
 
-#include "arolla/util/status_macros_backport.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "arolla/util/text.h"
 #include "koladata/arolla_utils.h"

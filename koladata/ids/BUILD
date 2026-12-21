@@ -44,8 +44,8 @@ cc_library(
         "//koladata/internal:data_item",
         "//koladata/internal/op_utils:auto_values_update",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
-        "@com_google_arolla//arolla/util:status_backport",
     ],
 )
 
@@ -59,8 +59,8 @@ cc_library(
         "//koladata/internal:data_item",
         "//koladata/internal/op_utils:auto_values_update",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
-        "@com_google_arolla//arolla/util:status_backport",
     ],
 )
 
@@ -73,7 +73,7 @@ cc_library(
         "//koladata:data_slice",
         "//koladata/internal/op_utils:auto_values_update",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
-        "@com_google_arolla//arolla/util:status_backport",
     ],
 )

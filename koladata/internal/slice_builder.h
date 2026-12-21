@@ -375,7 +375,7 @@ void SliceBuilder::InsertGuaranteedNotSet(int64_t id, const T& v) {
                        !std::is_same_v<T, std::nullopt_t>) {
     GetBufferBuilder<T>().Set(id, v);
   } else {
-    LOG(FATAL) << "Unexpected missing value";
+    LOG(DFATAL) << "Unexpected missing value";
   }
   types_buffer_.id_to_typeidx[id] = current_typeidx_;
 }
@@ -415,7 +415,7 @@ void SliceBuilder::TypedBuilder<T>::InsertGuaranteedNotSet(
                   std::is_same_v<OptionalOrT, arolla::view_type_t<T>>);
     bldr_.Set(id, v);
   } else {
-    LOG(FATAL) << "Unexpected missing value";
+    LOG(DFATAL) << "Unexpected missing value";
   }
   id_to_typeidx_[id] = typeidx_;
 }

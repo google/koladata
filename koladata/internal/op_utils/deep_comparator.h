@@ -28,7 +28,7 @@
 #include "absl/hash/hash.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
-#include "arolla/util/status_macros_backport.h"
+#include "absl/status/status_macros.h"
 #include "absl/strings/str_format.h"
 #include "koladata/internal/data_item.h"
 #include "koladata/internal/data_slice.h"

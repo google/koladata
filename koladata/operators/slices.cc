@@ -33,7 +33,7 @@
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
-#include "arolla/util/status_macros_backport.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
@@ -464,7 +464,7 @@ class GroupByIndicesProcessor {
           return this->keys_to_sort_[a] < this->keys_to_sort_[b];
         } else {
           (void)this;  // suppress unused lambda capture warning.
-          LOG(FATAL) << "sort for mixed type and ExprQuote is not allowed";
+          LOG(DFATAL) << "sort for mixed type and ExprQuote is not allowed";
           return false;
         }
       });

@@ -16,6 +16,7 @@
 
 #include "benchmark/benchmark.h"
 #include "gmock/gmock.h"
+#include "arolla/util/status_macros_backport.h"
 #include "absl/status/status_matchers.h"
 #include "arolla/dense_array/dense_array.h"
 #include "arolla/util/meta.h"

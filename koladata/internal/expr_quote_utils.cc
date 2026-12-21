@@ -16,7 +16,7 @@
 
 #include <string>
 
-#include "arolla/util/status_macros_backport.h"
+#include "absl/status/status_macros.h"
 #include "absl/strings/string_view.h"
 #include "arolla/expr/expr_debug_string.h"
 #include "arolla/expr/quote.h"

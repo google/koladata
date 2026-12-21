@@ -15,6 +15,7 @@
 #include "koladata/expr/constants.h"
 
 #include "gtest/gtest.h"
+#include "arolla/util/status_macros_backport.h"
 
 namespace koladata::expr {
 

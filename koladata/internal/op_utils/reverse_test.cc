@@ -19,6 +19,7 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "arolla/util/status_macros_backport.h"
 #include "arolla/jagged_shape/dense_array/jagged_shape.h"
 #include "arolla/util/text.h"
 #include "koladata/internal/data_item.h"

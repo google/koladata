@@ -52,7 +52,7 @@ SliceBuilder::BuildDataSliceVariant(StorageVariant& sv) {
   return std::visit(
       [this]<typename TS>(TS& ts) {
         if constexpr (std::is_same_v<TS, std::monostate>) {
-          LOG(FATAL) << "Unexpected std::monostate in "
+          LOG(DFATAL) << "Unexpected std::monostate in "
                          "SliceBuilder::BuildDataSliceVariant";
           return Res{false, 0, DataSliceImpl::Variant()};
         } else {

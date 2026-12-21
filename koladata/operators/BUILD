@@ -60,12 +60,12 @@ cc_library(
         "//koladata/internal:schema_utils",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
         "@com_google_arolla//arolla/dense_array",
         "@com_google_arolla//arolla/util",
-        "@com_google_arolla//arolla/util:status_backport",
         "@eigen",
     ],
 )
@@ -213,6 +213,7 @@ cc_library(
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
@@ -240,7 +241,6 @@ cc_library(
         "@com_google_arolla//arolla/qtype/standard_type_properties",
         "@com_google_arolla//arolla/serving",
         "@com_google_arolla//arolla/util",
-        "@com_google_arolla//arolla/util:status_backport",
     ],
 )
 
@@ -256,6 +256,7 @@ cc_test(
         "//py/koladata/operators:cc_operators",
         "@com_google_arolla//arolla/dense_array",
         "@com_google_arolla//arolla/util",
+        "@com_google_arolla//arolla/util:status_backport",
         "@com_google_benchmark//:benchmark_main",
         "@com_google_googletest//:gtest",
     ],
@@ -274,6 +275,7 @@ cc_test(
         "@com_google_arolla//arolla/dense_array",
         "@com_google_arolla//arolla/qexpr",
         "@com_google_arolla//arolla/util",
+        "@com_google_arolla//arolla/util:status_backport",
         "@com_google_benchmark//:benchmark_main",
         "@com_google_googletest//:gtest",
     ],
@@ -291,6 +293,7 @@ cc_test(
         "//py/koladata/operators:cc_operators",
         "@com_google_arolla//arolla/dense_array",
         "@com_google_arolla//arolla/util",
+        "@com_google_arolla//arolla/util:status_backport",
         "@com_google_benchmark//:benchmark_main",
         "@com_google_googletest//:gtest",
     ],
@@ -323,6 +326,7 @@ cc_library(
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
@@ -333,7 +337,6 @@ cc_library(
         "@com_google_arolla//arolla/qexpr/operators/strings:lib",
         "@com_google_arolla//arolla/qtype",
         "@com_google_arolla//arolla/util",
-        "@com_google_arolla//arolla/util:status_backport",
     ],
 )
 
@@ -343,10 +346,10 @@ cc_library(
     hdrs = ["json_stream_parser.h"],
     deps = [
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
-        "@com_google_arolla//arolla/util:status_backport",
     ],
 )
 
@@ -358,6 +361,7 @@ cc_test(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_arolla//arolla/util:status_backport",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -381,6 +385,7 @@ cc_library(
         "//koladata/proto:to_proto",
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
@@ -389,7 +394,6 @@ cc_library(
         "@com_google_arolla//arolla/dense_array",
         "@com_google_arolla//arolla/qexpr",
         "@com_google_arolla//arolla/util",
-        "@com_google_arolla//arolla/util:status_backport",
         "@com_google_protobuf//:json_util",
         "@com_google_protobuf//:protobuf",
         "@com_google_protobuf//:protobuf_headers",
@@ -413,12 +417,12 @@ cc_library(
         "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/types:span",
         "@com_google_arolla//arolla/qtype",
         "@com_google_arolla//arolla/util",
-        "@com_google_arolla//arolla/util:status_backport",
     ],
 )
 
@@ -434,6 +438,7 @@ cc_library(
         "//koladata/internal:schema_utils",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
@@ -441,7 +446,6 @@ cc_library(
         "@com_google_arolla//arolla/dense_array",
         "@com_google_arolla//arolla/qtype",
         "@com_google_arolla//arolla/util",
-        "@com_google_arolla//arolla/util:status_backport",
     ],
 )
 
@@ -459,6 +463,7 @@ cc_test(
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_arolla//arolla/dense_array",
         "@com_google_arolla//arolla/util",
+        "@com_google_arolla//arolla/util:status_backport",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -477,6 +482,7 @@ cc_test(
         "@com_google_arolla//arolla/dense_array",
         "@com_google_arolla//arolla/qexpr",
         "@com_google_arolla//arolla/util",
+        "@com_google_arolla//arolla/util:status_backport",
         "@com_google_benchmark//:benchmark_main",
         "@com_google_googletest//:gtest",
         "@com_google_protobuf//:protobuf",
@@ -531,6 +537,7 @@ cc_test(
         "@com_google_arolla//arolla/qexpr/operators/all",
         "@com_google_arolla//arolla/qtype",
         "@com_google_arolla//arolla/util",
+        "@com_google_arolla//arolla/util:status_backport",
         "@com_google_arolla//arolla/util/testing",
         "@com_google_googletest//:gtest_main",
     ],
@@ -556,6 +563,7 @@ cc_test(
         "@com_google_arolla//arolla/dense_array",
         "@com_google_arolla//arolla/memory",
         "@com_google_arolla//arolla/util",
+        "@com_google_arolla//arolla/util:status_backport",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -575,6 +583,7 @@ cc_test(
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
         "@com_google_arolla//arolla/memory",
+        "@com_google_arolla//arolla/util:status_backport",
         "@com_google_arolla//arolla/util/testing",
         "@com_google_googletest//:gtest_main",
     ],
@@ -596,6 +605,7 @@ cc_test(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_arolla//arolla/util",
+        "@com_google_arolla//arolla/util:status_backport",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -613,6 +623,7 @@ cc_test(
         "@com_google_arolla//arolla/expr/testing",
         "@com_google_arolla//arolla/qtype",
         "@com_google_arolla//arolla/util",
+        "@com_google_arolla//arolla/util:status_backport",
         "@com_google_arolla//arolla/util/testing",
         "@com_google_googletest//:gtest_main",
     ],

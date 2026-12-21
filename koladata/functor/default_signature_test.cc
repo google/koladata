@@ -18,6 +18,7 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "arolla/util/status_macros_backport.h"
 #include "koladata/expr/constants.h"
 #include "koladata/signature.h"
 #include "koladata/signature_storage.h"

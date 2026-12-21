@@ -22,7 +22,7 @@
 #include <utility>
 
 #include "absl/base/nullability.h"
-#include "arolla/util/status_macros_backport.h"
+#include "absl/status/status_macros.h"
 #include "absl/strings/string_view.h"
 #include "arolla/jagged_shape/array/qtype/qtype.h"
 #include "arolla/jagged_shape/dense_array/qtype/qtype.h"

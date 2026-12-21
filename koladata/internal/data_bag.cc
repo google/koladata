@@ -39,7 +39,7 @@
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
-#include "arolla/util/status_macros_backport.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
@@ -432,7 +432,7 @@ MergeOptions::ConflictHandlingOption ReverseConflictHandlingOption(
     case MergeOptions::kKeepOriginal:
       return MergeOptions::kOverwrite;
   }
-  LOG(FATAL) << "Invalid enum value encountered: " << static_cast<int>(option);
+  LOG(DFATAL) << "Invalid enum value encountered: " << static_cast<int>(option);
   return MergeOptions::kRaiseOnConflict;
 }
 

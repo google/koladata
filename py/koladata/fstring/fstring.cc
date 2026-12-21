@@ -21,7 +21,7 @@
 #include "absl/base/no_destructor.h"
 #include "absl/base/nullability.h"
 #include "absl/log/check.h"
-#include "arolla/util/status_macros_backport.h"
+#include "absl/status/status_macros.h"
 #include "absl/strings/string_view.h"
 #include "py/arolla/abc/py_expr.h"
 #include "py/arolla/abc/py_qvalue_specialization.h"

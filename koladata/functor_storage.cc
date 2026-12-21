@@ -14,7 +14,7 @@
 //
 #include "koladata/functor_storage.h"
 
-#include "arolla/util/status_macros_backport.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "arolla/qtype/qtype_traits.h"
 #include "koladata/data_bag.h"

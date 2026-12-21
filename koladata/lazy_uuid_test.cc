@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "gtest/gtest.h"
+#include "arolla/util/status_macros_backport.h"
 #include "absl/synchronization/barrier.h"
 #include "arolla/util/fingerprint.h"
 #include "koladata/internal/pseudo_random.h"

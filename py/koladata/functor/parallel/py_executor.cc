@@ -18,7 +18,7 @@
 
 #include <utility>
 
-#include "arolla/util/status_macros_backport.h"
+#include "absl/status/status_macros.h"
 #include "absl/strings/str_format.h"
 #include "arolla/qtype/qtype_traits.h"
 #include "arolla/util/cancellation.h"

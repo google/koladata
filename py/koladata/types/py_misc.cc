@@ -20,7 +20,7 @@
 #include <utility>
 
 #include "absl/base/nullability.h"
-#include "arolla/util/status_macros_backport.h"
+#include "absl/status/status_macros.h"
 #include "arolla/jagged_shape/dense_array/qtype/qtype.h"
 #include "arolla/qtype/typed_value.h"
 #include "koladata/data_slice.h"

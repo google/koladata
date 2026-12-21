@@ -19,6 +19,7 @@
 
 #include "benchmark/benchmark.h"
 #include "gmock/gmock.h"
+#include "arolla/util/status_macros_backport.h"
 #include "absl/log/check.h"
 #include "absl/status/status_matchers.h"
 #include "koladata/data_bag.h"
