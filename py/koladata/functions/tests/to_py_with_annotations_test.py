@@ -16,10 +16,9 @@
 
 from __future__ import annotations  # this is needed for the purpose
 # of this test.
-import collections
 import dataclasses
 import types as _py_types
-from typing import Any, Optional, TypeVar
+from typing import Any, Optional
 from absl.testing import absltest
 from koladata.functions import functions as fns
 from koladata.functions import object_factories
@@ -55,13 +54,6 @@ class Recursive:
 @dataclasses.dataclass
 class NodeWithTuple:
   children: tuple[NodeWithTuple, ...] = ()
-
-
-@dataclasses.dataclass
-class NodeWithOrderedDict:
-  d: collections.OrderedDict[str, NodeWithOrderedDict] = dataclasses.field(
-      default_factory=collections.OrderedDict
-  )
 
 
 @dataclasses.dataclass
@@ -137,8 +129,8 @@ class ToPyWithAnnotationsTest(absltest.TestCase):
 
     with self.assertRaisesRegex(
         ValueError,
-        'value is an entity or a dict, but requested output class is Obj; '
-        'expected a dataclass, SimpleNamespace or a dict class',
+        'value is an entity, but requested output class is Obj; '
+        'expected a dataclass, SimpleNamespace or dict',
     ):
       _ = py_conversions.to_py(
           fns.obj(a=fns.obj(a=1)),
@@ -293,25 +285,6 @@ class ToPyWithAnnotationsTest(absltest.TestCase):
         res, RecursiveWithCustomMeta(itself=RecursiveWithCustomMeta())
     )
 
-  def test_output_class_with_recursive_dict_subclass(self):
-    node = fns.new(d=fns.dict()).fork_bag()
-    node.d['node'] = node
-    res = py_conversions.to_py(node, output_class=NodeWithOrderedDict)
-    self.assertIsInstance(res, NodeWithOrderedDict)
-    self.assertIs(type(res.d), collections.OrderedDict)
-    self.assertIs(res.d['node'], res)
-
-    # OrderedDict itself is the cycle back-edge (exercises two-phase allocation
-    # of the dict subclass).
-    d = fns.dict().fork_bag()
-    d['node'] = fns.new(d=d)
-    res_back_edge = py_conversions.to_py(
-        fns.new(d=d), output_class=NodeWithOrderedDict
-    )
-    self.assertIsInstance(res_back_edge, NodeWithOrderedDict)
-    self.assertIs(type(res_back_edge.d), collections.OrderedDict)
-    self.assertIs(res_back_edge.d['node'].d, res_back_edge.d)
-
   def test_output_class_with_recursive_any_field(self):
     @dataclasses.dataclass
     class Wrapper:
@@ -327,32 +300,6 @@ class ToPyWithAnnotationsTest(absltest.TestCase):
     self.assertIs(res.x.itself, res.x)
     self.assertIs(res.x.items[0], res.x.items)
     self.assertIs(res.x.mapping['self'], res.x.mapping)
-
-  def test_output_class_to_dict_subclass(self):
-    init_args = []
-    k_t = TypeVar('k_t')
-    v_t = TypeVar('v_t')
-
-    class RecordingDict(dict[k_t, v_t]):
-
-      def __init__(self, *args, **kwargs):
-        init_args.append((args, kwargs))
-        super().__init__(*args, **kwargs)
-
-    res = py_conversions.to_py(
-        fns.new(a=1, b='x'), output_class=RecordingDict[str, Any]
-    )
-    self.assertIs(type(res), RecordingDict)
-    self.assertEqual(res, {'a': 1, 'b': 'x'})
-    self.assertEqual(init_args, [(({'a': 1, 'b': 'x'},), {})])
-
-    init_args.clear()
-    res = py_conversions.to_py(
-        fns.dict({1: 'x', 'b': 2}), output_class=RecordingDict[Any, Any]
-    )
-    self.assertIs(type(res), RecordingDict)
-    self.assertEqual(res, {1: 'x', 'b': 2})
-    self.assertEqual(init_args, [(({1: 'x', 'b': 2},), {})])
 
   def test_output_class_mixed_list_and_non_list(self):
     @dataclasses.dataclass

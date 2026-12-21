@@ -50,7 +50,7 @@ absl::Status BuildPySequence(
     absl::Span<const arolla::python::PyObjectPtr absl_nonnull> items);
 
 // Constructs Python key-value containers (`dict`, `types.SimpleNamespace`,
-// dataclasses, `dict` subclasses, and arbitrary callables).
+// dataclasses, and arbitrary callables).
 //
 // In the common case, callers skip `Preallocate` and pass a null `slot` to
 // `Build`, which allocates and initializes the instance immediately. To break
@@ -87,17 +87,15 @@ class PyKeyValueFactory {
   static absl::StatusOr<std::unique_ptr<PyKeyValueFactory> absl_nullable>
   FromObjArg(PyObject* absl_nonnull arg);
 
-  // Returns a factory for converting a Koda dict or entity to `target_class`
-  // (decaying `GenericAlias` such as `dict[K, V]` first).
+  // Returns a factory for converting a Koda dict or entity to `target_class`.
   //
-  // Supports classes constructible as `cls({k1: v1, ...})` (for `dict`
-  // subclasses) or `cls(k1=v1, ...)` (otherwise, e.g. dataclasses,
-  // `types.SimpleNamespace`, or callables). If the class uses the default
-  // `__new__` (and default metaclass `__call__`), `Preallocate` constructs an
-  // empty instance via `cls.__new__(cls)` and `Build` initializes it via
-  // `slot.__init__(...)` (with direct fast paths for `dict` and
-  // `types.SimpleNamespace`); otherwise `Preallocate` returns nullptr and
-  // `Build` calls `cls` directly.
+  // Supports `dict` (including `dict[K, V]` and `typing.Dict[K, V]`),
+  // dataclasses, and `types.SimpleNamespace`. Returns an error for any other
+  // class. If a dataclass uses the default `__new__` (and default metaclass
+  // `__call__`), `Preallocate` constructs an empty instance via
+  // `cls.__new__(cls)` and `Build` initializes it via `slot.__init__(...)`
+  // (with direct fast paths for `dict` and `types.SimpleNamespace`); otherwise
+  // `Preallocate` returns nullptr and `Build` calls `cls` directly.
   static absl::StatusOr<std::unique_ptr<PyKeyValueFactory> absl_nonnull>
   ForTargetClass(PyObject* absl_nonnull target_class);
 

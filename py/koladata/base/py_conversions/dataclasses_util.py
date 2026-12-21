@@ -86,9 +86,7 @@ def maybe_decay_optional(t: _Type) -> tuple[_Type, bool]:
 
 # Descriptions of the classes that Koda values can be converted to.
 _LIST_CLASSES = 'a sequence class, e.g. list[T] or tuple[T, ...]'
-_DICT_OR_ENTITY_CLASSES = (
-    'a dataclass, SimpleNamespace or a dict class, e.g. dict[K, V]'
-)
+_DICT_OR_ENTITY_CLASSES = 'a dataclass, SimpleNamespace or dict'
 
 
 def _raise_incompatible_class(
@@ -204,7 +202,7 @@ def get_class_field_type(
     # Handles `x: Any`, `x: Optional[Obj]` and `x: Obj | None`.
     return maybe_decay_optional(t)
 
-  if isinstance(origin_type, type) and issubclass(origin_type, typing.Mapping):
+  if origin_type is dict:
     args = typing.get_args(py_obj)
     if len(args) != 2:
       raise ValueError(f'expected dict; got instead: {origin_type}')

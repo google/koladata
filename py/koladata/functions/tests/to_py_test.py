@@ -873,26 +873,43 @@ class ToPyTest(parameterized.TestCase):
             dict_value,
             list[int],
             r'value is a dict, but requested output class is list\[int\]; '
-            + 'expected a dataclass, SimpleNamespace or a dict class',
+            + 'expected a dataclass, SimpleNamespace or dict',
         ),
         (
             'object_to_list',
             obj_value,
             list[int],
-            'value is an entity or a dict, but requested output class is '
-            + r'list\[int\]',
+            r'value is an entity, but requested output class is list\[int\]',
         ),
         (
             'object_to_bytes',
             obj_value,
             bytes,
-            'value is an entity or a dict, but requested output class is bytes',
+            'value is an entity, but requested output class is bytes',
         ),
         (
             'object_with_object_schema_to_int',
             fns.obj(x=1),
             int,
-            'value is an entity or a dict, but requested output class is int',
+            'value is an entity, but requested output class is int',
+        ),
+        (
+            'empty_entity_to_int',
+            fns.new(),
+            int,
+            'value is an entity, but requested output class is int',
+        ),
+        (
+            'empty_object_to_int',
+            fns.obj(),
+            int,
+            'value is an entity, but requested output class is int',
+        ),
+        (
+            'dict_with_entity_child_to_int',
+            fns.dict({'a': fns.new()}),
+            int,
+            'value is a dict, but requested output class is int',
         ),
         (
             'list_to_int',
@@ -969,7 +986,11 @@ class ToPyTest(parameterized.TestCase):
             ValueError, 'expected list/tuple/Sequence; got instead'
         ):
           _ = py_conversions.to_py(fns.list([1, 2]), output_class=cls)
-    with self.assertRaisesRegex(ValueError, 'expected dict; got instead'):
+    with self.assertRaisesRegex(
+        ValueError,
+        r'value is a dict, but requested output class is typing\.Dict;'
+        ' expected a dataclass, SimpleNamespace or dict',
+    ):
       _ = py_conversions.to_py(
           fns.dict({'k': 1}),
           output_class=typing.Dict,  # pylint: disable=g-bare-generic
@@ -1056,8 +1077,8 @@ class ToPyTest(parameterized.TestCase):
 
     with self.assertRaisesRegex(
         ValueError,
-        'value is an entity or a dict, but requested output class is Obj; '
-        'expected a dataclass, SimpleNamespace or a dict class',
+        'value is an entity, but requested output class is Obj; '
+        'expected a dataclass, SimpleNamespace or dict',
     ):
       _ = py_conversions.to_py(
           fns.obj(a=fns.obj(a=1)),
@@ -1148,15 +1169,11 @@ class ToPyTest(parameterized.TestCase):
     ):
       _ = o.to_py(output_class=class_c)
 
-  def test_output_class_converts_empty_obj_to_int(self):
-    # TODO: This should fail the same way as for non-empty
-    # entities.
-    self.assertEqual(py_conversions.to_py(fns.new(), output_class=int), 0)
-    self.assertEqual(
-        py_conversions.to_py(fns.list([fns.new()]), output_class=list[int]), [0]
-    )
-
   def test_output_class_primitive_for_root_container_fails(self):
+    with self.assertRaisesRegex(
+        ValueError, 'value is an entity, but requested output class is int'
+    ):
+      _ = py_conversions.to_py(fns.new(), output_class=int)
     with self.assertRaisesRegex(
         ValueError, 'value is a dict, but requested output class is str'
     ):

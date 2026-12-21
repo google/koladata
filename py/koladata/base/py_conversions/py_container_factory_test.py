@@ -42,19 +42,41 @@ class FrozenNode:
   next: Any = None
 
 
-Point = collections.namedtuple('Point', ['x', 'y'])
+@dataclasses.dataclass
+class Point:
+  """A dataclass with a custom `__new__`, i.e. constructed in one step."""
+
+  x: Any = None
+  y: Any = None
+
+  def __new__(cls, *args, **kwargs):
+    del args, kwargs
+    return super().__new__(cls)
 
 
-class CustomNewDict(dict):
+_T = typing.TypeVar('_T')
 
-  def __new__(cls, d=()):
-    return super().__new__(cls, d)
+
+@dataclasses.dataclass
+class Box(typing.Generic[_T]):
+  value: _T | None = None
+
+
+class _SubNamespace(types.SimpleNamespace):
+  pass
+
+
+class _BadRepr:
+
+  def __repr__(self):
+    raise RuntimeError('repr failed')
 
 
 def _failing_factory(**kw):
   raise RuntimeError(f'boom: {kw}')
 
 
+@dataclasses.dataclass(init=False)
 class _BadInit:
 
   def __init__(self, a):  # pylint: disable=return-in-init
@@ -189,12 +211,6 @@ class PyKeyValueFactoryTest(parameterized.TestCase):
       (PyKeyValueFactory.simple_namespace, {}, [], []),
       (lambda: PyKeyValueFactory.for_target_class(Node), {}, ['value'], [1]),
       (
-          lambda: PyKeyValueFactory.for_target_class(collections.OrderedDict),
-          {},
-          ['a'],
-          [1],
-      ),
-      (
           lambda: PyKeyValueFactory.for_target_class(Point),
           types.SimpleNamespace(),
           ['x', 'y'],
@@ -239,38 +255,6 @@ class PyKeyValueFactoryTest(parameterized.TestCase):
           {'a': 2, 'b': 3},
       ),
       (
-          collections.OrderedDict,
-          False,
-          True,
-          [1, 'b'],
-          [2, 3],
-          collections.OrderedDict([(1, 2), ('b', 3)]),
-      ),
-      (
-          collections.OrderedDict[Any, Any],
-          False,
-          True,
-          [1, 'b'],
-          [2, 3],
-          collections.OrderedDict([(1, 2), ('b', 3)]),
-      ),
-      (
-          collections.OrderedDict[str, int],
-          False,
-          True,
-          ['a', 'b'],
-          [2, 3],
-          collections.OrderedDict([('a', 2), ('b', 3)]),
-      ),
-      (
-          CustomNewDict,
-          False,
-          False,
-          [1, 'b'],
-          [2, 3],
-          CustomNewDict({1: 2, 'b': 3}),
-      ),
-      (
           types.SimpleNamespace,
           True,
           True,
@@ -281,14 +265,6 @@ class PyKeyValueFactoryTest(parameterized.TestCase):
       (Node, True, True, ['value', 'next'], [1, 2], Node(1, 2)),
       (FrozenNode, True, True, ['value', 'next'], [1, 2], FrozenNode(1, 2)),
       (Point, True, False, ['x', 'y'], [1, 2], Point(1, 2)),
-      (
-          lambda **kw: ('built', kw),
-          True,
-          False,
-          ['a'],
-          [1],
-          ('built', {'a': 1}),
-      ),
   )
   def test_for_target_class(
       self,
@@ -310,9 +286,8 @@ class PyKeyValueFactoryTest(parameterized.TestCase):
       self.assertEqual(res, expected)
 
   @parameterized.parameters(
-      (collections.OrderedDict, collections.OrderedDict()),
       (Node, Node()),
-      (lambda **kw: kw, {}),
+      (Point, Point()),
   )
   def test_empty_keys(self, cls, expected):
     factory = PyKeyValueFactory.for_target_class(cls)
@@ -337,6 +312,14 @@ class PyKeyValueFactoryTest(parameterized.TestCase):
           ['b', 'a'],
           [2, 1],
           [('a', 1), ('b', 2)],
+      ),
+      (
+          lambda **kw: sorted(kw.items()),
+          True,
+          False,
+          [],
+          [],
+          [],
       ),
   )
   def test_from_obj_arg(
@@ -406,6 +389,47 @@ class PyKeyValueFactoryTest(parameterized.TestCase):
     ):
       PyKeyValueFactory.from_dict_arg(1)
 
+  @parameterized.parameters(
+      (int, 'int'),
+      (tuple, 'tuple'),
+      (list[int], r'list\[int\]'),
+      (collections.OrderedDict, r'collections\.OrderedDict'),
+      (
+          collections.OrderedDict[str, int],
+          r'collections\.OrderedDict\[str, int\]',
+      ),
+      (typing.Dict, r'typing\.Dict'),
+      (types.GenericAlias(dict, (int,)), r'dict\[int\]'),
+      (typing.Mapping[str, int], r'typing\.Mapping\[str, int\]'),
+      (
+          collections_abc.Mapping[str, int],
+          r'collections\.abc\.Mapping\[str, int\]',
+      ),
+      (collections.UserDict[str, int], r'collections\.UserDict\[str, int\]'),
+      (typing.Annotated[dict, 'm'], r"typing\.Annotated\[dict, 'm'\]"),
+      (typing.Annotated[Node, 'm'], r"typing\.Annotated\[.*Node, 'm'\]"),
+      (Box[int], r'.*Box\[int\]'),
+      (_SubNamespace, '_SubNamespace'),
+      (lambda **kw: kw, r'<function .*<lambda>.*>'),
+      (collections.namedtuple('NamedTuple', ['x']), 'NamedTuple'),
+      (Node(), r'Node\(value=None, next=None\)'),
+  )
+  def test_for_target_class_unsupported_class(self, cls, name):
+    with self.assertRaisesRegex(
+        ValueError,
+        f'requested output class is {name}; expected a dataclass, '
+        'SimpleNamespace or dict',
+    ):
+      PyKeyValueFactory.for_target_class(cls)
+
+  def test_for_target_class_unsupported_bad_repr(self):
+    with self.assertRaisesRegex(
+        ValueError,
+        'requested output class is <unknown>; expected a dataclass, '
+        'SimpleNamespace or dict',
+    ):
+      PyKeyValueFactory.for_target_class(_BadRepr())
+
   def test_custom_metaclass_call_uses_one_phase(self):
     calls = []
 
@@ -415,10 +439,9 @@ class PyKeyValueFactoryTest(parameterized.TestCase):
         calls.append(kwargs)
         return super().__call__(**kwargs)
 
+    @dataclasses.dataclass
     class CustomObj(metaclass=CustomMeta):
-
-      def __init__(self, a):
-        self.a = a
+      a: int
 
     factory = PyKeyValueFactory.for_target_class(CustomObj)
     self.assertIsNone(factory.preallocate())
@@ -428,7 +451,6 @@ class PyKeyValueFactoryTest(parameterized.TestCase):
     self.assertEqual(calls, [{'a': 1}])
 
   @parameterized.parameters(
-      (collections.OrderedDict, 1),
       (Node, 'next'),
       (FrozenNode, 'next'),
   )
@@ -438,12 +460,27 @@ class PyKeyValueFactoryTest(parameterized.TestCase):
     self.assertIs(type(slot), cls)
     res = factory.build(slot, [key], [slot])
     self.assertIs(res, slot)
-    self.assertIs(res[key] if isinstance(res, dict) else getattr(res, key), res)
+    self.assertIs(getattr(res, key), res)
 
   @parameterized.parameters(
-      (Node, ['unknown'], [1], TypeError, 'unexpected keyword argument'),
-      (_failing_factory, ['a'], [1], RuntimeError, 'boom'),
       (
+          PyKeyValueFactory.for_target_class,
+          Node,
+          ['unknown'],
+          [1],
+          TypeError,
+          'unexpected keyword argument',
+      ),
+      (
+          PyKeyValueFactory.from_obj_arg,
+          _failing_factory,
+          ['a'],
+          [1],
+          RuntimeError,
+          'boom',
+      ),
+      (
+          PyKeyValueFactory.for_target_class,
           _BadInit,
           ['a'],
           [1],
@@ -452,15 +489,16 @@ class PyKeyValueFactoryTest(parameterized.TestCase):
       ),
   )
   def test_build_errors_are_propagated(
-      self, target_cls, keys, values, exc_type, message_regex
+      self, make_factory, target_cls, keys, values, exc_type, message_regex
   ):
-    factory = PyKeyValueFactory.for_target_class(target_cls)
+    factory = make_factory(target_cls)
     with self.assertRaisesRegex(exc_type, message_regex):
       _build(factory, keys, values)
 
   def test_two_phase_staticmethod_init(self):
     calls = []
 
+    @dataclasses.dataclass(init=False)
     class StaticInit:
 
       @staticmethod
@@ -468,11 +506,13 @@ class PyKeyValueFactoryTest(parameterized.TestCase):
         calls.append(kwargs)
 
     factory = PyKeyValueFactory.for_target_class(StaticInit)
+    self.assertIsNotNone(factory.preallocate())
     res = _build(factory, ['a'], [1])
     self.assertIs(type(res), StaticInit)
     self.assertEqual(calls, [{'a': 1}])
 
   def test_two_phase_preallocate_error_is_propagated(self):
+    @dataclasses.dataclass
     class Abstract(abc.ABC):
 
       @abc.abstractmethod

@@ -289,19 +289,15 @@ class ToPyVisitor : public internal::AbstractVisitor {
     const ObjectId dict_id = dict.value<ObjectId>();
     PyObject* target_class = LookupTargetClass(dict_id);
 
-    // Called before branching on `requires_string_keys()` so unsupported
-    // `target_class` values (e.g. `list[int]`) are rejected even for empty
-    // dicts.
-    ASSIGN_OR_RETURN(
-        std::optional<DataClassesUtil::FieldTypeDescriptor> dict_keys_class,
-        GetChildClass(target_class, schema::kDictKeysSchemaAttr));
-
     DCHECK_EQ(keys.size(), values.size());
 
     ASSIGN_OR_RETURN(const PyKeyValueFactory* factory,
                      GetKeyValueFactory(dict, target_class));
 
     if (!factory->requires_string_keys()) {
+      ASSIGN_OR_RETURN(
+          std::optional<DataClassesUtil::FieldTypeDescriptor> dict_keys_class,
+          GetChildClass(target_class, schema::kDictKeysSchemaAttr));
       ASSIGN_OR_RETURN(
           std::optional<DataClassesUtil::FieldTypeDescriptor> dict_values_class,
           GetChildClass(target_class, schema::kDictValuesSchemaAttr));
@@ -604,7 +600,13 @@ class ToPyVisitor : public internal::AbstractVisitor {
   absl::StatusOr<const PyKeyValueFactory* absl_nonnull> GetKeyValueFactory(
       const DataItem& item, PyObject* absl_nullable target_class) {
     if (target_class != nullptr && !Py_IsNone(target_class)) {
-      return GetOrCreateTargetClassFactory(target_class);
+      ASSIGN_OR_RETURN(const PyKeyValueFactory* factory,
+                       GetOrCreateTargetClassFactory(target_class),
+                       _.SetPrepend()
+                           << "value is "
+                           << (item.is_dict() ? "a dict" : "an entity")
+                           << ", but ");
+      return factory;
     }
     if (item.is_dict()) {
       return dict_factory_ != nullptr ? dict_factory_
@@ -671,6 +673,14 @@ class ToPyVisitor : public internal::AbstractVisitor {
     DCHECK(!schema.is_itemid_schema());
     if (schema.is_struct_schema()) {
       RETURN_IF_ERROR(CheckNotAsDataItemObject(item));
+      // Validate `target_class` before child traversal (so errors report the
+      // dict/entity kind rather than `GetChildClass`'s generic message) and
+      // after `as_data_item` filtering.
+      if (PyObject* target_class = LookupTargetClass(object_id);
+          target_class != nullptr && !Py_IsNone(target_class) &&
+          (item.is_entity() || item.is_dict())) {
+        RETURN_IF_ERROR(GetKeyValueFactory(item, target_class).status());
+      }
     }
     return true;
   }
