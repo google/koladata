@@ -238,6 +238,11 @@ class ToPyVisitor : public internal::AbstractVisitor {
       }
     }
     ASSIGN_OR_RETURN(const bool as_data_item, IsAsDataItemSchema(schema));
+    if (!output_class_descriptor_.has_value() &&
+        objects_not_to_convert_.empty() && !as_data_item &&
+        !has_as_data_item_objects_) {
+      return internal::SameTokenForAllObjects(ds);
+    }
     return internal::SameTokenForObjectsIf(
         ds, [&](int64_t, const DataItem& item) {
           return PrevisitItem(parent_token, transition_key, item, schema,
