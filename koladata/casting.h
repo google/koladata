@@ -15,13 +15,14 @@
 #ifndef KOLADATA_CASTING_H_
 #define KOLADATA_CASTING_H_
 
+#include <optional>
 #include <vector>
 
-#include "absl/log/check.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "koladata/data_slice.h"
 #include "koladata/internal/data_item.h"
+#include "koladata/internal/op_utils/deep_cast.h"
 
 namespace koladata {
 
@@ -216,10 +217,26 @@ namespace casting_internal {
 // traversing the attributes.
 //
 // Note: returns false, if to_schema is `kObject`.
-// Note: this method if internal for ToEntity, and is exposed here only for
-// testing purposes.
+// Note: this method is internal for ToEntity, and is exposed here only for
+// internal/testing purposes.
 bool IsProbablyCastableTo(const internal::DataItem& from_schema,
-               const internal::DataItem& to_schema);
+                          const internal::DataItem& to_schema);
+
+// Same as `IsProbablyCastableTo`, except `to_schema == schema::kObject` is
+// allowed for any `from_schema != schema::kItemId` (for recursive `OBJECT`
+// casting).
+bool IsProbablyDeepCastableTo(const internal::DataItem& from_schema,
+                              const internal::DataItem& to_schema);
+
+// Deeply casts `x` to `schema` (a valid scalar struct schema or `OBJECT`) using
+// `internal::DeepCastOp`, preserving `DeepDiff` diagnostics on the cold error
+// path for static struct-to-struct incompatibilities.
+absl::StatusOr<DataSlice> DeepCast(
+    const DataSlice& x, const DataSlice& schema,
+    const internal::DeepCastParams& params,
+    internal::DeepCastOp::AreSchemasCompatible schema_compatible_cb,
+    std::optional<internal::DeepCastOp::CastingCallback> cast_data_cb =
+        std::nullopt);
 
 }  // namespace casting_internal
 }  // namespace koladata

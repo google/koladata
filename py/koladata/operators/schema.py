@@ -178,10 +178,53 @@ def internal_cast_to_implicit(x, schema):  # pylint: disable=unused-argument
   raise NotImplementedError('implemented in the backend')
 
 
-@optools.as_backend_operator('kd.schema._deep_cast_to')
-def deep_cast_to_impl(
-    x, schema, allow_removing_attrs, allow_new_attrs, allow_dict_as_entity
-):
+@optools.add_to_registry(via_cc_operator_package=True)
+@optools.as_backend_operator(
+    'kd.schema.deep_cast_to',
+    qtype_constraints=[
+        qtype_utils.expect_data_slice(P.x),
+        qtype_utils.expect_data_slice(P.schema),
+        qtype_utils.expect_data_slice(P.allow_removing_attrs),
+        qtype_utils.expect_data_slice(P.allow_new_attrs),
+        qtype_utils.expect_data_slice(P.allow_dict_as_entity),
+    ],
+)
+def deep_cast_to(
+    x,
+    schema,
+    *,
+    allow_removing_attrs=False,
+    allow_new_attrs=False,
+    allow_dict_as_entity=False,
+):  # pylint: disable=unused-argument
+  """Returns `x` casted to provided `schema` using explicit casting rules.
+
+  In contrast to `kd.cast_to`, this operator always performs deep casting - even
+  when x.get_schema().get_itemid() == schema.get_itemid(). When casting to
+  `kd.OBJECT` (at the root or nested positions), reachable entities are
+  recursively converted to objects with implicit schemas whose attributes have
+  `kd.OBJECT` schema, lists get `LIST[OBJECT]` schema, and dicts get
+  `DICT{OBJECT, OBJECT}` schema; `ITEMID` schemas and struct `SCHEMA` values
+  cannot be cast to `kd.OBJECT`. `NoFollow` schemas are not supported.
+
+  Args:
+    x: DataSlice to cast.
+    schema: Schema to cast to.
+    allow_removing_attrs: If True, the `schema` may omit attributes that are
+      present in `x.get_schema()`. The values of such attributes would be
+      omitted from the result.
+    allow_new_attrs: If True, the `schema` may have additional attributes that
+      are not present in `x.get_schema()`. Additional attributes are set to
+      missing values.
+    allow_dict_as_entity: If True, dicts with STRING keys in `x` can be cast to
+      entities. Dicts with OBJECT keys are also supported, but their non-STRING
+      keys are ignored. Dict items whose keys are not attribute names of the
+      entity schema are ignored, and attributes missing in a dict are set to
+      missing values, regardless of `allow_removing_attrs` and
+      `allow_new_attrs`. The same dict cast to the same entity schema results in
+      the same entity; casting the same dict to multiple different entity
+      schemas raises an error.
+  """
   raise NotImplementedError('implemented in the backend')
 
 

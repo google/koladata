@@ -26,6 +26,7 @@
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "arolla/dense_array/dense_array.h"
@@ -43,6 +44,7 @@
 #include "koladata/internal/data_slice.h"
 #include "koladata/internal/dtype.h"
 #include "koladata/internal/object_id.h"
+#include "koladata/internal/op_utils/deep_cast.h"
 #include "koladata/internal/schema_attrs.h"
 #include "koladata/internal/schema_utils.h"
 #include "koladata/internal/testing/deep_op_utils.h"
@@ -59,6 +61,7 @@ using ::absl_testing::StatusIs;
 using ::koladata::internal::ObjectId;
 using ::koladata::internal::testing::DataBagEqual;
 using ::koladata::testing::IsEquivalentTo;
+using ::testing::AllOf;
 using ::testing::ContainsRegex;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
@@ -2543,6 +2546,128 @@ TEST(Alignment, AlignSchemas_Errors) {
                 StatusIs(absl::StatusCode::kInvalidArgument,
                          HasSubstr("cannot find a common schema")));
   }
+}
+
+TEST(DeepCastTest, IsProbablyDeepCastableTo) {
+  internal::DataItem entity_schema(internal::AllocateExplicitSchema());
+  struct TestCase {
+    internal::DataItem from;
+    internal::DataItem to;
+    bool expected;
+  };
+  const TestCase kCases[] = {
+      // OBJECT target allows everything except ITEMID.
+      {internal::DataItem(schema::kInt32), internal::DataItem(schema::kObject),
+       true},
+      {entity_schema, internal::DataItem(schema::kObject), true},
+      {internal::DataItem(schema::kObject), internal::DataItem(schema::kObject),
+       true},
+      {internal::DataItem(schema::kNone), internal::DataItem(schema::kObject),
+       true},
+      {internal::DataItem(schema::kSchema), internal::DataItem(schema::kObject),
+       true},
+      {internal::DataItem(schema::kItemId), internal::DataItem(schema::kObject),
+       false},
+      // Non-OBJECT targets delegate to IsProbablyCastableTo.
+      {internal::DataItem(schema::kInt32), internal::DataItem(schema::kFloat64),
+       true},
+      {internal::DataItem(schema::kInt32), internal::DataItem(schema::kMask),
+       false},
+      {entity_schema, entity_schema, true},
+      {internal::DataItem(schema::kItemId), entity_schema, false},
+  };
+  for (const auto& [from, to, expected] : kCases) {
+    SCOPED_TRACE(absl::StrFormat("%v -> %v", from, to));
+    EXPECT_EQ(casting_internal::IsProbablyDeepCastableTo(from, to), expected);
+  }
+}
+
+absl::StatusOr<DataSlice> RunDeepCast(
+    const DataSlice& x, const DataSlice& schema,
+    internal::DeepCastParams params = {},
+    std::optional<internal::DeepCastOp::CastingCallback> cast_data_cb =
+        std::nullopt) {
+  return casting_internal::DeepCast(x, schema, params,
+                                    casting_internal::IsProbablyDeepCastableTo,
+                                    cast_data_cb);
+}
+
+TEST(DeepCastTest, BaglessObjectToObject) {
+  DataSlice object_schema = test::Schema(schema::kObject);
+
+  // Primitives and DTypes stay bagless.
+  auto bagless_obj_prims = test::MixedDataSlice<int, schema::DType>(
+      {1, std::nullopt}, {std::nullopt, schema::kInt32});
+  EXPECT_THAT(RunDeepCast(bagless_obj_prims, object_schema),
+              IsOkAndHolds(IsEquivalentTo(bagless_obj_prims)));
+
+  // Non-schema ObjectIds error with "without DataBag".
+  auto bagless_obj_with_id = test::MixedDataSlice<int, internal::ObjectId>(
+      {1, std::nullopt}, {std::nullopt, internal::AllocateSingleObject()});
+  EXPECT_THAT(RunDeepCast(bagless_obj_with_id, object_schema),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("without DataBag")));
+
+  // Struct schema ObjectIds bypass the bagless guard and report the schema
+  // conversion error instead of "without DataBag".
+  internal::ObjectId schema_id = internal::AllocateExplicitSchema();
+  EXPECT_THAT(
+      RunDeepCast(test::DataItem(schema_id, schema::kObject), object_schema),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("cannot convert schema value")));
+
+  auto bagless_obj_schema_slice = test::MixedDataSlice<int, internal::ObjectId>(
+      {1, std::nullopt}, {std::nullopt, schema_id});
+  EXPECT_THAT(RunDeepCast(bagless_obj_schema_slice, object_schema),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("cannot convert schema value")));
+}
+
+TEST(DeepCastTest, DeepDiffFormattingSameSchemaIdAcrossSeparateBags) {
+  auto src_db = DataBag::EmptyMutable();
+  auto target_db = DataBag::EmptyMutable();
+  ASSERT_OK_AND_ASSIGN(auto named_src_schema,
+                       CreateNamedSchema(src_db, "SharedName", {"x"},
+                                         {test::Schema(schema::kInt32)}));
+  ASSERT_OK_AND_ASSIGN(auto named_target_schema,
+                       CreateNamedSchema(target_db, "SharedName", {"y"},
+                                         {test::Schema(schema::kInt32)}));
+  ASSERT_EQ(named_src_schema.item(), named_target_schema.item());
+  ASSERT_OK_AND_ASSIGN(
+      auto named_entity,
+      EntityCreator::FromAttrs(src_db, {"x"}, {test::DataItem(7)},
+                               named_src_schema));
+  EXPECT_THAT(
+      RunDeepCast(named_entity, named_target_schema),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               AllOf(HasSubstr("cannot be cast to entity schema"),
+                     HasSubstr("old_schema.x"), HasSubstr("new_schema.y"))));
+}
+
+TEST(DeepCastTest, NonInvalidArgumentErrorPreserved) {
+  auto src_db = DataBag::EmptyMutable();
+  auto target_db = DataBag::EmptyMutable();
+  ASSERT_OK_AND_ASSIGN(
+      auto inner, EntityCreator::FromAttrs(src_db, {"v"}, {test::DataItem(1)}));
+  ASSERT_OK_AND_ASSIGN(
+      auto mismatched_inner,
+      EntityCreator::FromAttrs(target_db, {"y"}, {test::DataItem(1)}));
+  ASSERT_OK_AND_ASSIGN(auto src_with_sub,
+                       EntityCreator::FromAttrs(src_db, {"x", "sub"},
+                                                {test::DataItem(1), inner}));
+  ASSERT_OK_AND_ASSIGN(
+      auto target_with_mismatched_sub,
+      EntityCreator::FromAttrs(target_db, {"x", "sub"},
+                               {test::DataItem(1), mismatched_inner}));
+  auto cancelling_cb =
+      [](const internal::DataSliceImpl&, const internal::DataItem&,
+         const internal::DataItem&) -> absl::StatusOr<internal::DataSliceImpl> {
+    return absl::CancelledError("operation cancelled");
+  };
+  EXPECT_THAT(
+      RunDeepCast(src_with_sub, target_with_mismatched_sub.GetSchema(),
+                  /*params=*/{}, cancelling_cb),
+      StatusIs(absl::StatusCode::kCancelled, HasSubstr("operation cancelled")));
 }
 
 }  // namespace

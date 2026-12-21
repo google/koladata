@@ -45,6 +45,7 @@
 #include "koladata/internal/dtype.h"
 #include "koladata/internal/object_id.h"
 #include "koladata/internal/op_utils/agg_common_schema.h"
+#include "koladata/internal/op_utils/deep_cast.h"
 #include "koladata/internal/op_utils/qexpr.h"
 #include "koladata/internal/schema_attrs.h"
 #include "koladata/metadata_utils.h"
@@ -149,40 +150,6 @@ absl::StatusOr<DataSlice> WithAdoptedSchema(const DataSlice& x,
   }
 }
 
-absl::StatusOr<DataSlice> CastToImpl(const DataSlice& x,
-                                     const DataSlice& schema,
-                                     bool allow_removing_attrs,
-                                     bool allow_new_attrs,
-                                     bool allow_dict_as_entity) {
-  RETURN_IF_ERROR(schema.VerifyIsSchema());
-  if (schema.item() == schema::kObject &&
-      x.GetSchemaImpl().is_struct_schema()) {
-    // If the slice is empty and has no bag, we don't need to create a bag to
-    // embed the schema (which would be ignored anyway on empty slices).
-    // We can just return the empty slice with OBJECT schema and no bag.
-    if (x.IsEmpty() && x.GetBag() == nullptr) {
-      return ::koladata::ToObject(x, /*validate_schema=*/false);
-    }
-    // This requires embedding the entity schema, which is a mutating operation.
-    AdoptionQueue adoption_queue;
-    adoption_queue.Add(x);
-    DataBagPtr result_db = DataBag::EmptyMutable();
-    RETURN_IF_ERROR(adoption_queue.AdoptInto(*result_db));
-    ASSIGN_OR_RETURN(auto res,
-                     ::koladata::ToObject(x.WithBag(std::move(result_db))));
-    DCHECK(res.GetBag() != nullptr);
-    return res.UnsafeMakeWholeOnImmutableDb();
-  } else {
-    ASSIGN_OR_RETURN(auto x_with_bag, WithAdoptedSchema(x, schema));
-    return ::koladata::CastToExplicit(
-        x_with_bag, schema.item(),
-        {.validate_schema = true,
-         .allow_removing_attrs = allow_removing_attrs,
-         .allow_new_attrs = allow_new_attrs,
-         .allow_dict_as_entity = allow_dict_as_entity});
-  }
-}
-
 }  // namespace
 
 absl::StatusOr<arolla::OperatorPtr> NewSchemaOperatorFamily::DoGetOperator(
@@ -246,8 +213,28 @@ absl::StatusOr<DataSlice> InternalMaybeNamedSchema(
 }
 
 absl::StatusOr<DataSlice> CastTo(const DataSlice& x, const DataSlice& schema) {
-  return CastToImpl(x, schema, /*allow_removing_attrs=*/false,
-                    /*allow_new_attrs=*/false, /*allow_dict_as_entity=*/false);
+  RETURN_IF_ERROR(schema.VerifyIsSchema());
+  if (schema.item() == schema::kObject &&
+      x.GetSchemaImpl().is_struct_schema()) {
+    // If the slice is empty and has no bag, we don't need to create a bag to
+    // embed the schema (which would be ignored anyway on empty slices).
+    // We can just return the empty slice with OBJECT schema and no bag.
+    if (x.IsEmpty() && x.GetBag() == nullptr) {
+      return ::koladata::ToObject(x, /*validate_schema=*/false);
+    }
+    // This requires embedding the entity schema, which is a mutating operation.
+    AdoptionQueue adoption_queue;
+    adoption_queue.Add(x);
+    DataBagPtr result_db = DataBag::EmptyMutable();
+    RETURN_IF_ERROR(adoption_queue.AdoptInto(*result_db));
+    ASSIGN_OR_RETURN(auto res,
+                     ::koladata::ToObject(x.WithBag(std::move(result_db))));
+    DCHECK(res.GetBag() != nullptr);
+    return res.UnsafeMakeWholeOnImmutableDb();
+  }
+  ASSIGN_OR_RETURN(auto x_with_bag, WithAdoptedSchema(x, schema));
+  return ::koladata::CastToExplicit(x_with_bag, schema.item(),
+                                    {.validate_schema = true});
 }
 
 absl::StatusOr<DataSlice> DeepCastTo(const DataSlice& x,
@@ -255,15 +242,23 @@ absl::StatusOr<DataSlice> DeepCastTo(const DataSlice& x,
                                      const DataSlice& allow_removing_attrs,
                                      const DataSlice& allow_new_attrs,
                                      const DataSlice& allow_dict_as_entity) {
+  RETURN_IF_ERROR(schema.VerifyIsSchema());
   RETURN_IF_ERROR(ExpectPresentScalar("allow_removing_attrs",
                                       allow_removing_attrs, schema::kBool));
   RETURN_IF_ERROR(
       ExpectPresentScalar("allow_new_attrs", allow_new_attrs, schema::kBool));
   RETURN_IF_ERROR(ExpectPresentScalar("allow_dict_as_entity",
                                       allow_dict_as_entity, schema::kBool));
-  return CastToImpl(x, schema, allow_removing_attrs.item().value<bool>(),
-                    allow_new_attrs.item().value<bool>(),
-                    allow_dict_as_entity.item().value<bool>());
+  if (!schema.IsStructSchema() && schema.item() != schema::kObject) {
+    return ::koladata::CastToExplicit(x, schema.item());
+  }
+  internal::DeepCastParams params{
+      .allow_removing_attrs = allow_removing_attrs.item().value<bool>(),
+      .allow_new_attrs = allow_new_attrs.item().value<bool>(),
+      .allow_dict_as_entity = allow_dict_as_entity.item().value<bool>(),
+  };
+  return casting_internal::DeepCast(x, schema, params,
+                                    casting_internal::IsProbablyDeepCastableTo);
 }
 
 absl::StatusOr<DataSlice> InternalCastToImplicit(const DataSlice& x,

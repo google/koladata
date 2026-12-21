@@ -737,6 +737,55 @@ TEST_P(DeepSchemaCompatibleTest, DictAsEntityAttrOrder) {
   EXPECT_THAT(diff_paths, ::testing::UnorderedElementsAre(".A", ".z"));
 }
 
+TEST_P(DeepSchemaCompatibleTest, StructAndNonStructDTypesCompatible) {
+  auto db = DataBagImpl::CreateEmptyDatabag();
+  auto inner_schema = AllocateSchema();
+  auto from_none_schema = AllocateSchema();
+  auto to_struct_schema = AllocateSchema();
+  auto from_struct_schema = AllocateSchema();
+  auto to_itemid_schema = AllocateSchema();
+  auto to_none_schema = AllocateSchema();
+  TriplesT schema_triples = {
+      {inner_schema, {{"x", DataItem(schema::kInt32)}}},
+      {from_none_schema, {{"a", DataItem(schema::kNone)}}},
+      {to_struct_schema, {{"a", inner_schema}}},
+      {from_struct_schema, {{"a", inner_schema}}},
+      {to_itemid_schema, {{"a", DataItem(schema::kItemId)}}},
+      {to_none_schema, {{"a", DataItem(schema::kNone)}}},
+  };
+  SetSchemaTriples(*db, schema_triples);
+  SetSchemaTriples(*db, GenSchemaTriplesFoTests());
+  SetDataTriples(*db, GenDataTriplesForTest());
+
+  auto compat_cb = [](const DataItem& from, const DataItem& to) {
+    if (to.is_struct_schema()) {
+      return from.is_struct_schema() || from == schema::kNone;
+    }
+    if (from.is_struct_schema()) {
+      return to == schema::kItemId || to == schema::kNone;
+    }
+    return schema::IsImplicitlyCastableTo(from, to);
+  };
+
+  for (const auto& [from_schema, to_schema] :
+       std::vector<std::pair<DataItem, DataItem>>{
+           {from_none_schema, to_struct_schema},
+           {from_struct_schema, to_itemid_schema},
+           {from_struct_schema, to_none_schema},
+       }) {
+    SCOPED_TRACE(from_schema.DebugString() + " -> " + to_schema.DebugString());
+    auto result_db = DataBagImpl::CreateEmptyDatabag();
+    auto op = DeepSchemaCompatibleOp(result_db.get(), {}, compat_cb);
+    ASSERT_OK_AND_ASSIGN(
+        (auto [is_compatible, result_item]),
+        op(from_schema, *GetMainDb(db), {GetFallbackDb(db).get()}, to_schema,
+           *GetMainDb(db), {GetFallbackDb(db).get()}));
+    EXPECT_TRUE(is_compatible);
+    ASSERT_OK_AND_ASSIGN(auto diffs, op.GetDiffPaths(result_item));
+    EXPECT_THAT(diffs, ::testing::IsEmpty());
+  }
+}
+
 }  // namespace
 
 }  // namespace koladata::internal

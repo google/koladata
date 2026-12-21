@@ -422,7 +422,6 @@ OPERATOR("kd.proto.to_proto_json", ToProtoJson);
 //
 OPERATOR("kd.schema._agg_common_schema", AggCommonSchema,
          "kd.schema.agg_common_schema");
-OPERATOR("kd.schema._deep_cast_to", DeepCastTo, "kd.schema.deep_cast_to");
 // Don't pass the display name, because it's confusing.
 // TODO: Use the outer lambda's name instead.
 AROLLA_REGISTER_QEXPR_OPERATOR(
@@ -433,6 +432,7 @@ AROLLA_REGISTER_QEXPR_OPERATOR(
 OPERATOR("kd.schema._unsafe_cast_to", UnsafeCastTo,
               "kd.schema.unsafe_cast_to");
 OPERATOR("kd.schema.cast_to", CastTo);
+OPERATOR("kd.schema.deep_cast_to", DeepCastTo);
 OPERATOR("kd.schema.dict_schema", DictSchema);
 OPERATOR("kd.schema.get_item_schema", GetItemSchema);
 OPERATOR("kd.schema.get_key_schema", GetKeySchema);

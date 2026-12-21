@@ -186,6 +186,7 @@ cc_library(
         "//koladata/internal/op_utils:apply_filter",
         "//koladata/internal/op_utils:coalesce_with_filtered",
         "//koladata/internal/op_utils:collapse",
+        "//koladata/internal/op_utils:deep_cast",
         "//koladata/internal/op_utils:deep_clone",
         "//koladata/internal/op_utils:deep_uuid",
         "//koladata/internal/op_utils:equal",

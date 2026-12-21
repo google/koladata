@@ -209,7 +209,7 @@ class SchemaCompatibleComparator : public AbstractComparator {
   }
   bool NeedDeepCompare(const TraverseHelper::Transition& lhs,
                        const TraverseHelper::Transition& rhs) override {
-    return (lhs.item != schema::kObject && rhs.item != schema::kObject);
+    return lhs.item.is_struct_schema() && rhs.item.is_struct_schema();
   }
   bool HasDiff() const { return diff_found_; }
 

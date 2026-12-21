@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -51,6 +52,7 @@
 #include "koladata/internal/dtype.h"
 #include "koladata/internal/object_id.h"
 #include "koladata/internal/op_utils/base62.h"
+#include "koladata/internal/op_utils/deep_cast.h"
 #include "koladata/internal/op_utils/deep_diff.h"
 #include "koladata/internal/op_utils/deep_schema_compatible.h"
 #include "koladata/internal/op_utils/extract.h"
@@ -319,6 +321,176 @@ absl::StatusOr<DataSlice> ExtractWithDictsAsEntities(
                            std::move(result_db), DataSlice::Wholeness::kWhole);
 }
 
+absl::Status AssertSchemasCompatible(
+    const DataSlice& from_schema, const DataSlice& to_schema,
+    internal::DeepSchemaCompatibleOp::SchemaCompatibleParams
+        schema_compatibility_params,
+    internal::DeepSchemaCompatibleOp::CompatibleCallback
+        schemas_compatibility_callback) {
+  const auto& from_schema_impl = from_schema.impl<internal::DataItem>();
+  const auto& to_schema_impl = to_schema.impl<internal::DataItem>();
+  const auto& from_db = from_schema.GetBag();
+  const auto& to_db = to_schema.GetBag();
+  if (from_schema_impl == to_schema_impl && from_db == to_db) {
+    return absl::OkStatus();
+  }
+  if (!from_schema_impl.holds_value<internal::ObjectId>() ||
+      !to_schema_impl.holds_value<internal::ObjectId>()) {
+    if (!schemas_compatibility_callback(from_schema_impl, to_schema_impl)) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "(deep) casting from %v to entity schema %v is currently not "
+          "supported",
+          SchemaImplToStr(from_schema_impl, from_db),
+          SchemaImplToStr(to_schema_impl, to_db)));
+    }
+    return absl::OkStatus();
+  }
+  if (from_db == nullptr || to_db == nullptr) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("(deep) casting from entity schema %v to entity schema "
+                        "%v without DataBag is currently not supported",
+                        from_schema_impl, to_schema_impl));
+  }
+  FlattenFallbackFinder from_fb_finder(*from_db);
+  FlattenFallbackFinder to_fb_finder(*to_db);
+  DataBagPtr new_databag = DataBag::EmptyMutable();
+  ASSIGN_OR_RETURN(auto& new_databag_impl, new_databag->GetMutableImpl());
+  internal::DeepSchemaCompatibleOp deep_schema_compatible_op(
+      &new_databag_impl, schema_compatibility_params,
+      schemas_compatibility_callback);
+  ASSIGN_OR_RETURN((auto [are_compatible, diff_item]),
+                   deep_schema_compatible_op(
+                       from_schema_impl, from_db->GetImpl(),
+                       from_fb_finder.GetFlattenFallbacks(), to_schema_impl,
+                       to_db->GetImpl(), to_fb_finder.GetFlattenFallbacks()));
+  if (are_compatible) {
+    return absl::OkStatus();
+  }
+  ReprOption repr_option({.depth = 2,
+                          .item_limit = 5,
+                          .unbounded_type_max_len = 100,
+                          .show_databag_id = false});
+  auto diff_paths_or =
+      deep_schema_compatible_op.GetDiffPaths(diff_item, /*max_count=*/5);
+  if (!diff_paths_or.ok()) {
+    LOG(ERROR) << "Failed to get diff paths: "
+               << diff_paths_or.status().message();
+    return absl::InvalidArgumentError(
+        absl::StrFormat("DataSlice with schema %v cannot be cast to entity "
+                        "schema %v; failed to generate diff representation",
+                        SchemaImplToStr(from_schema_impl, from_db),
+                        SchemaImplToStr(to_schema_impl, to_db)));
+  }
+  std::vector<std::string> mismatches;
+  for (const auto& diff : *diff_paths_or) {
+    auto diff_item_repr_or = DiffItemRepr(
+        diff, new_databag_impl, to_db, internal::DeepDiff::kRhsAttr, kNewName,
+        from_db, internal::DeepDiff::kLhsAttr, kOldName, repr_option);
+    if (diff_item_repr_or.ok()) {
+      mismatches.push_back(std::move(*diff_item_repr_or));
+    } else {
+      LOG(ERROR) << "Failed to get diff item repr: "
+                 << diff_item_repr_or.status().message();
+    }
+  }
+  return absl::InvalidArgumentError(absl::StrFormat(
+      "DataSlice with schema %v\n\ncannot be cast to entity schema %v;\n\n%s",
+      SchemaImplToStr(from_schema_impl, from_db),
+      SchemaImplToStr(to_schema_impl, to_db),
+      absl::StrJoin(mismatches, "\n\n")));
+}
+
+bool IsNoFollowSchema(const internal::DataItem& schema) {
+  return schema.holds_value<internal::ObjectId>() &&
+         schema.value<internal::ObjectId>().IsNoFollowSchema();
+}
+
+bool ContainsNonSchemaObjectIds(const DataSlice& x) {
+  return x.VisitImpl([](const auto& impl) {
+    if constexpr (std::is_same_v<std::decay_t<decltype(impl)>,
+                                 internal::DataItem>) {
+      return impl.template holds_value<internal::ObjectId>() &&
+             !impl.template value<internal::ObjectId>().IsSchema();
+    } else {
+      const auto& allocs = impl.allocation_ids();
+      if (allocs.empty() && !allocs.contains_small_allocation_id()) {
+        return false;
+      }
+      bool found = false;
+      impl.VisitValues([&](const auto& array) {
+        if constexpr (std::is_same_v<
+                          typename std::decay_t<decltype(array)>::base_type,
+                          internal::ObjectId>) {
+          array.ForEachPresent([&](int64_t /*idx*/, internal::ObjectId id) {
+            if (!id.IsSchema()) {
+              found = true;
+            }
+          });
+        }
+      });
+      return found;
+    }
+  });
+}
+
+// TODO: Remove this helper once `internal::DeepCastOp` natively
+// produces rich schema-mismatch error messages.
+// On the cold error path of `DeepCast`, attempts to re-diagnose static
+// struct-to-struct schema incompatibilities via `DeepSchemaCompatibleOp` to
+// preserve rich DeepDiff error messages.
+absl::Status MaybeFormatDeepDiffError(
+    const DataSlice& x, const DataSlice& schema,
+    const internal::DeepCastParams& params,
+    internal::DeepCastOp::AreSchemasCompatible schema_compatible_cb,
+    absl::Status original_error) {
+  if (!absl::IsInvalidArgument(original_error) || !schema.IsStructSchema() ||
+      schema.GetBag() == nullptr || schema.item().is_implicit_schema() ||
+      IsNoFollowSchema(schema.item())) {
+    return original_error;
+  }
+  DataSlice from_schema = x.GetSchema();
+  if (from_schema.item() == schema::kObject) {
+    if (x.GetBag() == nullptr) {
+      return original_error;
+    }
+    internal::DataItem narrowed = GetNarrowedSchema(x);
+    if (!narrowed.is_struct_schema()) {
+      return original_error;
+    }
+    auto ds = DataSlice::Create(narrowed, internal::DataItem(schema::kSchema),
+                                x.GetBag());
+    if (!ds.ok()) {
+      return original_error;
+    }
+    from_schema = std::move(*ds);
+  }
+  if (IsNoFollowSchema(from_schema.item())) {
+    return original_error;
+  }
+  // `TraverseHelper::SchemaTransitions` returns empty transitions for
+  // `NoFollow` schemas, so stop descent on any nested `NoFollow` and preserve
+  // `DeepCastOp`'s original error.
+  bool saw_nofollow = false;
+  auto guarded_cb = [&](const internal::DataItem& lhs,
+                        const internal::DataItem& rhs) {
+    if (IsNoFollowSchema(lhs) || IsNoFollowSchema(rhs)) {
+      saw_nofollow = true;
+      return false;
+    }
+    return schema_compatible_cb(lhs, rhs);
+  };
+  absl::Status compat_status = AssertSchemasCompatible(
+      from_schema, schema,
+      {.allow_removing_attrs = params.allow_removing_attrs,
+       .allow_new_attrs = params.allow_new_attrs,
+       .allow_dict_as_entity = params.allow_dict_as_entity},
+      guarded_cb);
+  if (saw_nofollow || compat_status.ok()) {
+    return original_error;
+  }
+  return compat_status;
+}
+
 }  // namespace
 
 namespace casting_internal {
@@ -374,79 +546,71 @@ bool IsProbablyCastableTo(const internal::DataItem& from_schema,
   ABSL_UNREACHABLE();
 }
 
-absl::Status AssertSchemasCompatible(
-    const DataSlice& from_schema, const internal::DataItem& to_schema_impl,
-    internal::DeepSchemaCompatibleOp::SchemaCompatibleParams
-        schema_compatibility_params,
-    internal::DeepSchemaCompatibleOp::CompatibleCallback
-        schemas_compatibility_callback) {
-  const auto& from_schema_impl = from_schema.impl<internal::DataItem>();
-  if (from_schema_impl == to_schema_impl) {
-    return absl::OkStatus();
+bool IsProbablyDeepCastableTo(const internal::DataItem& from_schema,
+                              const internal::DataItem& to_schema) {
+  DCHECK(from_schema.is_schema());
+  DCHECK(to_schema.is_schema());
+  if (to_schema == schema::kObject) {
+    return from_schema != schema::kItemId;
   }
-  if (!from_schema_impl.holds_value<internal::ObjectId>() ||
-      !to_schema_impl.holds_value<internal::ObjectId>()) {
-    if (!schemas_compatibility_callback(from_schema_impl, to_schema_impl)) {
-      return absl::InvalidArgumentError(absl::StrFormat(
-          "(deep) casting from %v to entity schema %v is currently not "
-          "supported",
-          SchemaImplToStr(from_schema_impl, from_schema.GetBag()),
-          SchemaImplToStr(to_schema_impl, from_schema.GetBag())));
+  return IsProbablyCastableTo(from_schema, to_schema);
+}
+
+absl::StatusOr<DataSlice> DeepCast(
+    const DataSlice& x, const DataSlice& schema,
+    const internal::DeepCastParams& params,
+    internal::DeepCastOp::AreSchemasCompatible schema_compatible_cb,
+    std::optional<internal::DeepCastOp::CastingCallback> cast_data_cb) {
+  DCHECK_OK(schema.VerifyIsSchema());
+  if (schema.item() == schema::kObject &&
+      x.GetSchemaImpl().is_primitive_schema() &&
+      schema_compatible_cb(x.GetSchemaImpl(), schema.item())) {
+    return x.VisitImpl([&](const auto& impl) -> absl::StatusOr<DataSlice> {
+      return DataSlice::Create(impl, x.GetShape(), schema.item(),
+                               /*db=*/nullptr);
+    });
+  }
+  if (x.GetBag() == nullptr && !IsNoFollowSchema(x.GetSchemaImpl()) &&
+      !IsNoFollowSchema(schema.item()) &&
+      ((x.GetSchemaImpl().is_struct_schema() &&
+        !(schema.item() == schema::kObject && x.IsEmpty())) ||
+       (x.GetSchemaImpl() == schema::kObject &&
+        ContainsNonSchemaObjectIds(x)))) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "(deep) casting from %v to %v without DataBag is currently not "
+        "supported",
+        x.GetSchemaImpl(), schema.item()));
+  }
+  const DataBag& x_bag =
+      x.GetBag() == nullptr ? *DataBag::GetStaticEmpty() : *x.GetBag();
+  FlattenFallbackFinder x_fb(x_bag);
+  const internal::DataBagImpl* schema_db =
+      schema.GetBag() == nullptr ? nullptr : &schema.GetBag()->GetImpl();
+  FlattenFallbackFinder schema_fb =
+      schema.GetBag() == nullptr ? FlattenFallbackFinder()
+                                 : FlattenFallbackFinder(*schema.GetBag());
+  DataBagPtr result_db = DataBag::EmptyMutable();
+  ASSIGN_OR_RETURN(internal::DataBagImpl & result_db_impl,
+                   result_db->GetMutableImpl());
+  internal::DeepCastOp deep_cast_op(&result_db_impl, params,
+                                    schema_compatible_cb, cast_data_cb);
+  return x.VisitImpl([&](const auto& impl) -> absl::StatusOr<DataSlice> {
+    auto casted_impl = deep_cast_op(impl, x.GetSchemaImpl(), x_bag.GetImpl(),
+                                    x_fb.GetFlattenFallbacks(), schema.item(),
+                                    schema_db, schema_fb.GetFlattenFallbacks());
+    if (!casted_impl.ok()) {
+      return MaybeFormatDeepDiffError(x, schema, params, schema_compatible_cb,
+                                      std::move(casted_impl).status());
     }
-    return absl::OkStatus();
-  }
-  const auto& db = from_schema.GetBag();
-  if (db == nullptr) {
-    return absl::InvalidArgumentError(
-        absl::StrFormat("(deep) casting from entity schema %v to entity schema "
-                        "%v without DataBag is currently not supported",
-                        from_schema_impl, to_schema_impl));
-  }
-  FlattenFallbackFinder fb_finder(*db);
-  auto fallbacks_span = fb_finder.GetFlattenFallbacks();
-  DataBagPtr new_databag = DataBag::EmptyMutable();
-  ASSIGN_OR_RETURN(auto& new_databag_impl, new_databag->GetMutableImpl());
-  internal::DeepSchemaCompatibleOp deep_schema_compatible_op(
-      &new_databag_impl, schema_compatibility_params,
-      schemas_compatibility_callback);
-  ASSIGN_OR_RETURN(
-      (auto [are_compatible, diff_item]),
-      deep_schema_compatible_op(from_schema_impl, db->GetImpl(), fallbacks_span,
-                                to_schema_impl, db->GetImpl(), fallbacks_span));
-  if (are_compatible) {
-    return absl::OkStatus();
-  }
-  ReprOption repr_option({.depth = 2,
-                          .item_limit = 5,
-                          .unbounded_type_max_len = 100,
-                          .show_databag_id = false});
-  auto diff_paths_or =
-      deep_schema_compatible_op.GetDiffPaths(diff_item, /*max_count=*/5);
-  if (!diff_paths_or.ok()) {
-    LOG(ERROR) << "Failed to get diff paths: "
-               << diff_paths_or.status().message();
-    return absl::InvalidArgumentError(
-        absl::StrFormat("DataSlice with schema %v cannot be cast to entity "
-                        "schema %v; failed to generate diff representation",
-                        SchemaImplToStr(from_schema_impl, db),
-                        SchemaImplToStr(to_schema_impl, db)));
-  }
-  std::vector<std::string> mismatches;
-  for (const auto& diff : *diff_paths_or) {
-    auto diff_item_repr_or = DiffItemRepr(
-        diff, new_databag_impl, db, internal::DeepDiff::kRhsAttr, kNewName, db,
-        internal::DeepDiff::kLhsAttr, kOldName, repr_option);
-    if (diff_item_repr_or.ok()) {
-      mismatches.push_back(std::move(*diff_item_repr_or));
-    } else {
-      LOG(ERROR) << "Failed to get diff item repr: "
-                 << diff_item_repr_or.status().message();
+    if (schema.item() == schema::kObject && result_db_impl.IsEmpty()) {
+      return DataSlice::Create(*std::move(casted_impl), x.GetShape(),
+                               schema.item(), /*db=*/nullptr);
     }
-  }
-  return absl::InvalidArgumentError(absl::StrFormat(
-      "DataSlice with schema %v\n\ncannot be cast to entity schema %v;\n\n%s",
-      SchemaImplToStr(from_schema_impl, db),
-      SchemaImplToStr(to_schema_impl, db), absl::StrJoin(mismatches, "\n\n")));
+    result_db->UnsafeMakeImmutable();
+    return DataSlice::Create(*std::move(casted_impl), x.GetShape(),
+                             schema.item(), std::move(result_db),
+                             DataSlice::Wholeness::kWhole);
+  });
 }
 
 absl::StatusOr<DataSlice> CastByExtracting(
@@ -458,8 +622,12 @@ absl::StatusOr<DataSlice> CastByExtracting(
         "casting by extracting is only supported for entity schemas, got %v",
         schema_item));
   }
+  ASSIGN_OR_RETURN(
+      DataSlice target_schema,
+      DataSlice::Create(schema_item, internal::DataItem(schema::kSchema),
+                        x.GetBag()));
   RETURN_IF_ERROR(
-      AssertSchemasCompatible(x.GetSchema(), schema_item,
+      AssertSchemasCompatible(x.GetSchema(), target_schema,
                               {.allow_removing_attrs = allow_removing_attrs,
                                .allow_new_attrs = allow_new_attrs,
                                .allow_dict_as_entity = allow_dict_as_entity},

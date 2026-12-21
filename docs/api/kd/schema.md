@@ -61,7 +61,12 @@ Args:
 <pre class="no-copy"><code class="lang-text no-auto-prettify">Returns `x` casted to provided `schema` using explicit casting rules.
 
 In contrast to `kd.cast_to`, this operator always performs deep casting - even
-when x.get_schema().get_itemid() == schema.get_itemid().
+when x.get_schema().get_itemid() == schema.get_itemid(). When casting to
+`kd.OBJECT` (at the root or nested positions), reachable entities are
+recursively converted to objects with implicit schemas whose attributes have
+`kd.OBJECT` schema, lists get `LIST[OBJECT]` schema, and dicts get
+`DICT{OBJECT, OBJECT}` schema; `ITEMID` schemas and struct `SCHEMA` values
+cannot be cast to `kd.OBJECT`. `NoFollow` schemas are not supported.
 
 Args:
   x: DataSlice to cast.
@@ -77,8 +82,9 @@ Args:
     keys are ignored. Dict items whose keys are not attribute names of the
     entity schema are ignored, and attributes missing in a dict are set to
     missing values, regardless of `allow_removing_attrs` and
-    `allow_new_attrs`. Within a single call, the same dict cast to the same
-    entity schema results in the same entity.</code></pre>
+    `allow_new_attrs`. The same dict cast to the same entity schema results in
+    the same entity; casting the same dict to multiple different entity
+    schemas raises an error.</code></pre>
 
 ### `kd.schema.dict_schema(key_schema, value_schema)` {#kd.schema.dict_schema}
 Aliases:
