@@ -75,6 +75,18 @@ class PyKeyValueFactory {
   static absl::StatusOr<const PyKeyValueFactory* absl_nonnull>
   SimpleNamespace();
 
+  // Parses a user-provided `dict_factory` (`fn(d)`) or `obj_factory`
+  // (`fn(**attrs)`) callable argument. Returns nullptr for `None`, or a
+  // `TypeError` status on invalid input.
+  //
+  // Only `dict` and (for `FromObjArg`) `types.SimpleNamespace` support
+  // preallocation (circular references); all other callables construct objects
+  // in one step (`Preallocate()` returns nullptr).
+  static absl::StatusOr<std::unique_ptr<PyKeyValueFactory> absl_nullable>
+  FromDictArg(PyObject* absl_nonnull arg);
+  static absl::StatusOr<std::unique_ptr<PyKeyValueFactory> absl_nullable>
+  FromObjArg(PyObject* absl_nonnull arg);
+
   // Returns a factory for converting a Koda dict or entity to `target_class`
   // (decaying `GenericAlias` such as `dict[K, V]` first).
   //

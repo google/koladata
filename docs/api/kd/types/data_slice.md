@@ -1044,7 +1044,7 @@ Args:
 Returns:
   A new DataSlice with items selected by indices.</code></pre>
 
-### `DataSlice.to_py(ds: DataSlice, *, max_depth: int = 2, obj_as_dict: bool = False, include_missing_attrs: bool = True, output_class: Any | None = None) -> Any` {#kd.types.DataSlice.to_py}
+### `DataSlice.to_py(ds: DataSlice, *, max_depth: int = 2, obj_as_dict: bool = False, include_missing_attrs: bool = True, output_class: Any | None = None, dict_factory: Callable[..., Any] | None = None, obj_factory: Callable[..., Any] | None = None) -> Any` {#kd.types.DataSlice.to_py}
 
 <pre class="no-copy"><code class="lang-text no-auto-prettify">Returns a readable python object from a DataSlice.
 
@@ -1060,7 +1060,15 @@ Args:
     are converted to `types.SimpleNamespace` instances.
   include_missing_attrs: whether to include attributes with None value in
     objects.
-  output_class: If not None, will be used recursively as the output type.</code></pre>
+  output_class: If not None, will be used recursively as the output type.
+  dict_factory: Class or callable `(d) -&gt; res` to construct dicts when no
+    target class is specified; defaults to `dict` when `None`. Circular
+    references are not supported for factories other than `dict`.
+  obj_factory: Class or callable `(**kwargs) -&gt; res` to construct
+    objects/entities when no target class is specified; defaults to
+    `types.SimpleNamespace` when `None`. Cannot be used with
+    `obj_as_dict=True`. Circular references are not supported for factories
+    other than `dict` and `types.SimpleNamespace`.</code></pre>
 
 ### `DataSlice.to_pytree(ds: DataSlice, max_depth: int = 2, include_missing_attrs: bool = True) -> Any` {#kd.types.DataSlice.to_pytree}
 

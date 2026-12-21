@@ -262,7 +262,7 @@ class ToPyWithAnnotationsTest(absltest.TestCase):
     with self.assertRaisesRegex(
         ValueError,
         'circular reference is not supported when converting to an immutable '
-        r'type \(such as tuple\) or a type with a custom __new__ or metaclass '
+        r'type \(such as tuple\), a type with a custom __new__ or metaclass '
         '__call__',
     ):
       _ = py_conversions.to_py(x, output_class=RecursiveWithCustomNew)
@@ -282,7 +282,7 @@ class ToPyWithAnnotationsTest(absltest.TestCase):
     with self.assertRaisesRegex(
         ValueError,
         'circular reference is not supported when converting to an immutable '
-        r'type \(such as tuple\) or a type with a custom __new__ or metaclass '
+        r'type \(such as tuple\), a type with a custom __new__ or metaclass '
         '__call__',
     ):
       _ = py_conversions.to_py(x, output_class=RecursiveWithCustomMeta)

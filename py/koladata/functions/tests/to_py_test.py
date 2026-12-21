@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import collections
 import dataclasses
 import gc
 import math
@@ -44,6 +45,19 @@ def mutable_obj():
 def _default_obj(**attrs):
   """Returns an object equal to what `to_py` creates without output_class."""
   return _py_types.SimpleNamespace(**attrs)
+
+
+class _CustomObj:
+  """Custom class distinct from SimpleNamespace."""
+
+  def __init__(self, **kwargs):
+    self.__dict__.update(kwargs)
+
+  def __eq__(self, other):
+    return type(self) is type(other) and self.__dict__ == other.__dict__
+
+  def __repr__(self):
+    return f'_CustomObj({self.__dict__!r})'
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1696,8 +1710,26 @@ class ToPyTest(parameterized.TestCase):
         [{'x': 1, 'y': 2}, {'x': 3, 'y': None}],
     )
 
-    self.assertIsNone(py_conversions.to_py(x, include_missing_attrs=False)[1].y)
-    self.assertIsNone(py_conversions.to_py(x, include_missing_attrs=True)[1].y)
+    self.assertEqual(
+        py_conversions.to_py(x, include_missing_attrs=False),
+        [_default_obj(x=1, y=2), _default_obj(x=3)],
+    )
+    self.assertEqual(
+        py_conversions.to_py(x, include_missing_attrs=True),
+        [_default_obj(x=1, y=2), _default_obj(x=3, y=None)],
+    )
+
+    # A present attribute whose custom factory returns None is still included.
+    obj_with_empty_dict = fns.obj(a=fns.dict(), b=1)
+    self.assertEqual(
+        py_conversions.to_py(
+            obj_with_empty_dict,
+            dict_factory=lambda d: d or None,
+            obj_factory=dict,
+            include_missing_attrs=False,
+        ),
+        {'a': None, 'b': 1},
+    )
 
   @parameterized.named_parameters(
       ('int', 5),
@@ -2517,6 +2549,197 @@ class ToPyTest(parameterized.TestCase):
     res = py_conversions.to_pytree(root, max_depth=2)
     testing.assert_equal(res['flagged'], flagged_item)
     self.assertEqual(res['regular'], {'b': 2})
+
+  def test_dict_factory_class_and_callable(self):
+    d = fns.dict({'outer': fns.dict({1: 'a', 2: 'b'})})
+    res = py_conversions.to_py(d, dict_factory=collections.OrderedDict)
+    self.assertIs(type(res), collections.OrderedDict)
+    self.assertIs(type(res['outer']), collections.OrderedDict)
+    self.assertEqual(res, {'outer': {1: 'a', 2: 'b'}})
+
+    res_empty = py_conversions.to_py(
+        fns.dict(), dict_factory=collections.OrderedDict
+    )
+    self.assertIs(type(res_empty), collections.OrderedDict)
+    self.assertEqual(res_empty, {})
+
+    # One-phase custom callable.
+    simple = fns.dict({'a': 1, 'b': 2})
+    self.assertEqual(
+        py_conversions.to_py(simple, dict_factory=lambda x: set(x.items())),
+        {('a', 1), ('b', 2)},
+    )
+
+    # Errors from dict_factory are propagated.
+    ns_factory = lambda x: _py_types.SimpleNamespace(**x)
+    self.assertEqual(
+        py_conversions.to_py(simple, dict_factory=ns_factory),
+        _py_types.SimpleNamespace(a=1, b=2),
+    )
+    with self.assertRaisesRegex(TypeError, 'keywords must be strings'):
+      _ = py_conversions.to_py(fns.dict({1: 'a'}), dict_factory=ns_factory)
+
+  def test_dict_factory_self_reference(self):
+    root = fns.dict().fork_bag()
+    root['self'] = root
+
+    with self.subTest('dict'):
+      res = py_conversions.to_py(root, dict_factory=dict)
+      self.assertIs(type(res), dict)
+      self.assertIs(res['self'], res)
+
+    for name, factory in [
+        ('custom_class', collections.OrderedDict),
+        ('callable', lambda x: {**x}),
+    ]:
+      with self.subTest(name):
+        with self.assertRaisesRegex(
+            ValueError,
+            'circular reference is not supported when converting to an '
+            r'immutable type \(such as tuple\), a type with a custom __new__ '
+            'or metaclass __call__, or a custom dict_factory/obj_factory',
+        ):
+          _ = py_conversions.to_py(root, dict_factory=factory)
+
+  def test_obj_factory_class(self):
+    root = fns.obj(
+        entity=fns.new(x=1, y='abc', empty=fns.new()),
+        empty_obj=fns.obj(),
+        **{'a.b': 1, '(ext)': fns.obj(c=2)},
+    )
+    res = py_conversions.to_py(root, max_depth=-1, obj_factory=_CustomObj)
+    self.assertEqual(
+        res,
+        _CustomObj(
+            entity=_CustomObj(x=1, y='abc', empty=_CustomObj()),
+            empty_obj=_CustomObj(),
+            **{'a.b': 1, '(ext)': _CustomObj(c=2)},
+        ),
+    )
+
+  def test_obj_factory_custom_new_and_callable(self):
+    point_cls = collections.namedtuple('Point', ['x', 'y'])
+    obj = fns.obj(x=3, y=4)
+    res_nt = py_conversions.to_py(obj, obj_factory=point_cls)
+    self.assertEqual(res_nt, point_cls(x=3, y=4))
+
+    res_fn = py_conversions.to_py(
+        obj, obj_factory=lambda **kw: tuple(sorted(kw.items()))
+    )
+    self.assertEqual(res_fn, (('x', 3), ('y', 4)))
+
+  def test_obj_factory_self_reference(self):
+    root = mutable_obj()
+    root.x = fns.obj()
+    root.x.y = root
+    root.lst = fns.list([root])
+    root.dct = fns.dict({'self': root})
+
+    with self.subTest('simple_namespace'):
+      res = py_conversions.to_py(
+          root, max_depth=-1, obj_factory=_py_types.SimpleNamespace
+      )
+      self.assertIs(type(res), _py_types.SimpleNamespace)
+      self.assertIs(res.x.y, res)
+      self.assertIs(res.lst[0], res)
+      self.assertIs(res.dct['self'], res)
+
+    with self.subTest('dict'):
+      res = py_conversions.to_py(root, max_depth=-1, obj_factory=dict)
+      self.assertIs(type(res), dict)
+      self.assertIs(res['x']['y'], res)
+      self.assertIs(res['lst'][0], res)
+      self.assertIs(res['dct']['self'], res)
+
+    for name, factory in [
+        ('custom_class', _CustomObj),
+        (
+            'callable',
+            lambda **kw: _py_types.SimpleNamespace(**kw),  # pylint: disable=unnecessary-lambda
+        ),
+    ]:
+      with self.subTest(name):
+        with self.assertRaisesRegex(
+            ValueError,
+            'circular reference is not supported when converting to an '
+            r'immutable type \(such as tuple\), a type with a custom __new__ '
+            'or metaclass __call__, or a custom dict_factory/obj_factory',
+        ):
+          _ = py_conversions.to_py(root, max_depth=-1, obj_factory=factory)
+
+  def test_both_dict_and_obj_factory(self):
+    x = fns.obj(obj_attr=fns.obj(a=1), dict_attr=fns.dict({'k': 'v'}))
+    res = x.to_py(
+        dict_factory=collections.OrderedDict,
+        obj_factory=_CustomObj,
+    )
+    self.assertIs(type(res.dict_attr), collections.OrderedDict)
+    self.assertEqual(
+        res,
+        _CustomObj(
+            obj_attr=_CustomObj(a=1),
+            dict_attr=collections.OrderedDict({'k': 'v'}),
+        ),
+    )
+
+  def test_factories_with_output_class(self):
+    @dataclasses.dataclass
+    class Container:
+      typed_obj: A
+      typed_dict: dict[str, int]
+      any_dict: Any
+      any_obj: Any
+
+    c = fns.new(
+        typed_obj=fns.new(y=1),
+        typed_dict=fns.dict({'a': 1}),
+        any_dict=fns.dict({'k': 2}),
+        any_obj=fns.new(x=10),
+    )
+    res = py_conversions.to_py(
+        c,
+        output_class=Container,
+        dict_factory=collections.OrderedDict,
+        obj_factory=_CustomObj,
+    )
+    self.assertEqual(
+        res,
+        Container(
+            typed_obj=A(y=1),
+            typed_dict={'a': 1},
+            any_dict=collections.OrderedDict({'k': 2}),
+            any_obj=_CustomObj(x=10),
+        ),
+    )
+    self.assertIs(type(res.typed_dict), dict)
+    self.assertIs(type(res.any_dict), collections.OrderedDict)
+
+  @parameterized.parameters(
+      (
+          dict(obj_as_dict=True, obj_factory=_py_types.SimpleNamespace),
+          ValueError,
+          'cannot pass both obj_as_dict and obj_factory',
+      ),
+      (
+          dict(obj_as_dict='false'),
+          TypeError,
+          'expecting obj_as_dict to be a bool, got str',
+      ),
+      (
+          dict(dict_factory=123),
+          TypeError,
+          'expecting dict_factory to be callable, got int',
+      ),
+      (
+          dict(obj_factory='not_callable'),
+          TypeError,
+          'expecting obj_factory to be callable, got str',
+      ),
+  )
+  def test_factory_arg_errors(self, kwargs, exc_type, message_regex):
+    x = fns.obj(x=1)
+    with self.assertRaisesRegex(exc_type, message_regex):
+      _ = py_conversions.to_py(x, **kwargs)
 
 
 class ToPytreeTest(absltest.TestCase):

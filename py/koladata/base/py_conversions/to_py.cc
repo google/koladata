@@ -97,19 +97,25 @@ std::string PyObjectTypeName(PyObject* py_obj) {
 // to get the Python object corresponding to the root DataItem.
 class ToPyVisitor : public internal::AbstractVisitor {
  public:
-  ToPyVisitor(bool obj_as_dict, bool include_missing_attrs,
+  // `obj_factory` is used for objects/entities without a target class; if null,
+  // `types.SimpleNamespace` is used. `dict_factory` is used for dicts without a
+  // target class; if null, plain dicts are used.
+  ToPyVisitor(bool include_missing_attrs,
               const absl::flat_hash_set<ObjectId>& objects_not_to_convert,
               DataBagPtr db, internal::DataBagImpl::FallbackSpan fallback_span,
               std::optional<DataClassesUtil::FieldTypeDescriptor>
                   output_class_descriptor,
-              DataClassesUtil dataclasses_util)
-      : obj_as_dict_(obj_as_dict),
-        include_missing_attrs_(include_missing_attrs),
+              DataClassesUtil dataclasses_util,
+              const PyKeyValueFactory* absl_nullable dict_factory,
+              const PyKeyValueFactory* absl_nullable obj_factory)
+      : include_missing_attrs_(include_missing_attrs),
         objects_not_to_convert_(objects_not_to_convert),
         dataclasses_util_(std::move(dataclasses_util)),
         db_(std::move(db)),
         fallback_span_(fallback_span),
-        output_class_descriptor_(std::move(output_class_descriptor)) {}
+        output_class_descriptor_(std::move(output_class_descriptor)),
+        dict_factory_(dict_factory),
+        obj_factory_(obj_factory) {}
 
   ItemToPyConverter GetItemToPyConverter() {
     return [&](const DataItem& item) -> absl::StatusOr<PyObjectPtr> {
@@ -443,8 +449,7 @@ class ToPyVisitor : public internal::AbstractVisitor {
         return attr_names[a] < attr_names[b];
       });
       for (size_t i : indices) {
-        if (obj_as_dict_ && !include_missing_attrs_ &&
-            !attr_values[i].has_value()) {
+        if (!include_missing_attrs_ && !attr_values[i].has_value()) {
           continue;
         }
         ASSIGN_OR_RETURN(PyObjectPtr py_value,
@@ -602,16 +607,15 @@ class ToPyVisitor : public internal::AbstractVisitor {
       return GetOrCreateTargetClassFactory(target_class);
     }
     if (item.is_dict()) {
-      return PyKeyValueFactory::Dict();
+      return dict_factory_ != nullptr ? dict_factory_
+                                      : PyKeyValueFactory::Dict();
     }
     if (!item.is_entity()) {
       return absl::InternalError(
           "expected an entity or dict when creating a factory");
     }
-    if (obj_as_dict_) {
-      return PyKeyValueFactory::Dict();
-    }
-    return PyKeyValueFactory::SimpleNamespace();
+    return obj_factory_ != nullptr ? obj_factory_
+                                   : PyKeyValueFactory::SimpleNamespace();
   }
 
   // Tracks `output_class` target classes, caches unconverted leaves
@@ -729,8 +733,8 @@ class ToPyVisitor : public internal::AbstractVisitor {
     if (entry.obj == nullptr) {
       return absl::InvalidArgumentError(
           "circular reference is not supported when converting to an immutable "
-          "type (such as tuple) or a type with a custom __new__ or metaclass "
-          "__call__");
+          "type (such as tuple), a type with a custom __new__ or metaclass "
+          "__call__, or a custom dict_factory/obj_factory");
     }
     return PyObjectPtr::NewRef(entry.obj.get());
   }
@@ -824,7 +828,6 @@ class ToPyVisitor : public internal::AbstractVisitor {
                       std::optional<DataClassesUtil::FieldTypeDescriptor>>
       classes_by_path_;
 
-  bool obj_as_dict_ = false;
   bool include_missing_attrs_ = false;
   bool has_as_data_item_objects_ = false;
   // Ids of leaf DataItems, which will remain as DataItems and not be
@@ -835,12 +838,16 @@ class ToPyVisitor : public internal::AbstractVisitor {
   DataBagPtr db_;
   internal::DataBagImpl::FallbackSpan fallback_span_;
   std::optional<DataClassesUtil::FieldTypeDescriptor> output_class_descriptor_;
+  const PyKeyValueFactory* absl_nullable dict_factory_;
+  const PyKeyValueFactory* absl_nullable obj_factory_;
 };
 
 PyObject* absl_nullable ToPyImplInternal(
-    const DataSlice& ds, DataBagPtr bag, bool obj_as_dict,
-    bool include_missing_attrs, const absl::flat_hash_set<ObjectId>& leaf_ids,
-    PyObject* output_class) {
+    const DataSlice& ds, DataBagPtr bag, bool include_missing_attrs,
+    const absl::flat_hash_set<ObjectId>& leaf_ids,
+    PyObject* absl_nonnull output_class,
+    const PyKeyValueFactory* absl_nullable dict_factory,
+    const PyKeyValueFactory* absl_nullable obj_factory) {
   DataClassesUtil dataclasses_util;
   std::optional<DataClassesUtil::FieldTypeDescriptor> output_class_descriptor;
   if (output_class != Py_None) {
@@ -867,8 +874,9 @@ PyObject* absl_nullable ToPyImplInternal(
       fb_finder.GetFlattenFallbacks();
   // We use original DataBag in ToPyVisitor.
   std::shared_ptr<ToPyVisitor> visitor = std::make_shared<ToPyVisitor>(
-      obj_as_dict, include_missing_attrs, leaf_ids, bag, fallback_span,
-      std::move(output_class_descriptor), std::move(dataclasses_util));
+      include_missing_attrs, leaf_ids, bag, fallback_span,
+      std::move(output_class_descriptor), std::move(dataclasses_util),
+      dict_factory, obj_factory);
   // We use extracted DataBag for traversal.
   internal::VectorizedTraverser traverse_op(bag->GetImpl(), fallback_span,
                                             visitor);
@@ -889,9 +897,11 @@ PyObject* absl_nullable ToPyImplInternal(
   return res.release();
 }
 
-PyObject* absl_nullable ToPyImpl(const DataSlice& ds, int max_depth,
-                                 bool obj_as_dict, bool include_missing_attrs,
-                                 PyObject* output_class) {
+PyObject* absl_nullable ToPyImpl(
+    const DataSlice& ds, int max_depth, bool include_missing_attrs,
+    PyObject* absl_nonnull output_class,
+    const PyKeyValueFactory* absl_nullable dict_factory,
+    const PyKeyValueFactory* absl_nullable obj_factory) {
   // When `max_depth != -1`, we want objects/dicts/lists at `max_depth`
   // to be kept as DataItems and not converted to Python objects.
   // To do that, we extract a DataSlice, and keep track of the leaf DataItems.
@@ -906,8 +916,9 @@ PyObject* absl_nullable ToPyImpl(const DataSlice& ds, int max_depth,
   // Otherwise we use extract only to limit the depth.
   if (ds.GetBag() == nullptr || ds.GetSchemaImpl().is_itemid_schema() ||
       output_class != Py_None || max_depth == -1) {
-    return ToPyImplInternal(ds, ds.GetBag(), obj_as_dict, include_missing_attrs,
-                            objects_not_to_convert, output_class);
+    return ToPyImplInternal(ds, ds.GetBag(), include_missing_attrs,
+                            objects_not_to_convert, output_class, dict_factory,
+                            obj_factory);
   }
   auto leaf_callback = [&](const DataSliceImpl& slice, const DataItem& schema) {
     for (const DataItem& item : slice) {
@@ -922,9 +933,9 @@ PyObject* absl_nullable ToPyImpl(const DataSlice& ds, int max_depth,
                        ds, ds.GetSchema(), max_depth,
                        /*casting_callback=*/std::nullopt, leaf_callback),
                    arolla::python::SetPyErrFromStatus(_));
-  return ToPyImplInternal(extracted_ds, ds.GetBag(), obj_as_dict,
-                          include_missing_attrs, objects_not_to_convert,
-                          output_class);
+  return ToPyImplInternal(extracted_ds, ds.GetBag(), include_missing_attrs,
+                          objects_not_to_convert, output_class, dict_factory,
+                          obj_factory);
 }
 
 }  // namespace
@@ -937,7 +948,8 @@ PyObject* absl_nullable PyDataSlice_to_py(PyObject* self,
   arolla::python::PyCancellationScope cancellation_scope;
   static const absl::NoDestructor parser(FastcallArgParser(
       /*pos_only_n=*/0, /*parse_kwargs=*/false,
-      {"max_depth", "obj_as_dict", "include_missing_attrs", "output_class"}));
+      {"max_depth", "include_missing_attrs", "output_class", "dict_factory",
+       "obj_factory"}));
   FastcallArgParser::Args args;
   if (!parser->Parse(py_args, nargs, py_kwnames, args)) {
     return nullptr;
@@ -960,20 +972,6 @@ PyObject* absl_nullable PyDataSlice_to_py(PyObject* self,
   if (PyErr_Occurred()) {
     return nullptr;
   }
-
-  PyObject* py_obj_as_dict = args.kw_only_args["obj_as_dict"];
-  if (py_obj_as_dict == nullptr) {
-    PyErr_SetString(PyExc_TypeError,
-                    "_to_py_impl() missing required keyword argument: "
-                    "'obj_as_dict'");
-    return nullptr;
-  }
-  if (!PyBool_Check(py_obj_as_dict)) {
-    PyErr_Format(PyExc_TypeError, "expecting obj_as_dict to be a bool, got %s",
-                 Py_TYPE(py_obj_as_dict)->tp_name);
-    return nullptr;
-  }
-  const bool obj_as_dict = py_obj_as_dict == Py_True;
 
   PyObject* py_include_missing_attrs =
       args.kw_only_args["include_missing_attrs"];
@@ -999,8 +997,19 @@ PyObject* absl_nullable PyDataSlice_to_py(PyObject* self,
     return nullptr;
   }
 
-  return ToPyImpl(ds, max_depth, obj_as_dict, include_missing_attrs,
-                  output_class);
+  std::unique_ptr<PyKeyValueFactory> dict_factory;
+  if (PyObject* arg = args.kw_only_args["dict_factory"]; arg != nullptr) {
+    ASSIGN_OR_RETURN(dict_factory, PyKeyValueFactory::FromDictArg(arg),
+                     arolla::python::SetPyErrFromStatus(_));
+  }
+  std::unique_ptr<PyKeyValueFactory> obj_factory;
+  if (PyObject* arg = args.kw_only_args["obj_factory"]; arg != nullptr) {
+    ASSIGN_OR_RETURN(obj_factory, PyKeyValueFactory::FromObjArg(arg),
+                     arolla::python::SetPyErrFromStatus(_));
+  }
+
+  return ToPyImpl(ds, max_depth, include_missing_attrs, output_class,
+                  dict_factory.get(), obj_factory.get());
 }
 
 }  // namespace koladata::python

@@ -532,6 +532,8 @@ def to_py(
     obj_as_dict: bool = False,
     include_missing_attrs: bool = True,
     output_class: Any | None = None,
+    dict_factory: Callable[..., Any] | None = None,
+    obj_factory: Callable[..., Any] | None = None,
 ) -> Any:
   """Returns a readable python object from a DataSlice.
 
@@ -548,16 +550,33 @@ def to_py(
     include_missing_attrs: whether to include attributes with None value in
       objects.
     output_class: If not None, will be used recursively as the output type.
+    dict_factory: Class or callable `(d) -> res` to construct dicts when no
+      target class is specified; defaults to `dict` when `None`. Circular
+      references are not supported for factories other than `dict`.
+    obj_factory: Class or callable `(**kwargs) -> res` to construct
+      objects/entities when no target class is specified; defaults to
+      `types.SimpleNamespace` when `None`. Cannot be used with
+      `obj_as_dict=True`. Circular references are not supported for factories
+      other than `dict` and `types.SimpleNamespace`.
   """
+  if not isinstance(obj_as_dict, bool):
+    raise TypeError(
+        f'expecting obj_as_dict to be a bool, got {type(obj_as_dict).__name__}'
+    )
   if output_class in (Any, Any | None):
     output_class = None
-  if obj_as_dict and output_class is not None:
-    raise ValueError('obj_as_dict cannot be used with output_class')
+  if obj_as_dict:
+    if obj_factory is not None:
+      raise ValueError('cannot pass both obj_as_dict and obj_factory')
+    if output_class is not None:
+      raise ValueError('obj_as_dict cannot be used with output_class')
+    obj_factory = dict
   return ds._to_py_impl(  # pylint: disable=protected-access
       max_depth=max_depth,
-      obj_as_dict=obj_as_dict,
       include_missing_attrs=include_missing_attrs,
       output_class=output_class,
+      dict_factory=dict_factory,
+      obj_factory=obj_factory,
   )
 
 

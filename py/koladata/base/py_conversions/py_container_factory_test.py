@@ -319,6 +319,93 @@ class PyKeyValueFactoryTest(parameterized.TestCase):
     self.assertEqual(factory.build(None, [], []), expected)
     self.assertEqual(_build(factory, [], []), expected)
 
+  @parameterized.parameters(
+      (dict, False, True, ['a', 'b'], [1, 2], {'a': 1, 'b': 2}),
+      (
+          types.SimpleNamespace,
+          True,
+          True,
+          ['a', 'b'],
+          [1, 2],
+          types.SimpleNamespace(a=1, b=2),
+      ),
+      (Node, True, False, ['value', 'next'], [1, 2], Node(1, 2)),
+      (
+          lambda **kw: sorted(kw.items()),
+          True,
+          False,
+          ['b', 'a'],
+          [2, 1],
+          [('a', 1), ('b', 2)],
+      ),
+  )
+  def test_from_obj_arg(
+      self, arg, requires_string_keys, two_phase, keys, values, expected
+  ):
+    factory = PyKeyValueFactory.from_obj_arg(arg)
+    self.assertEqual(factory.requires_string_keys(), requires_string_keys)
+    self.assertEqual(factory.preallocate() is not None, two_phase)
+    for res in (
+        factory.build(None, keys, values),
+        _build(factory, keys, values),
+    ):
+      self.assertIs(type(res), type(expected))
+      self.assertEqual(res, expected)
+
+  @parameterized.parameters(
+      (dict, True, [1, 'b'], [2, 3], {1: 2, 'b': 3}),
+      (
+          collections.OrderedDict,
+          False,
+          [2, 1],
+          ['b', 'a'],
+          collections.OrderedDict([(2, 'b'), (1, 'a')]),
+      ),
+      (
+          types.SimpleNamespace,
+          False,
+          ['a', 'b'],
+          [1, 2],
+          types.SimpleNamespace(a=1, b=2),
+      ),
+      (
+          lambda d: sorted(d.items()),
+          False,
+          [2, 1],
+          ['b', 'a'],
+          [(1, 'a'), (2, 'b')],
+      ),
+  )
+  def test_from_dict_arg(self, arg, two_phase, keys, values, expected):
+    factory = PyKeyValueFactory.from_dict_arg(arg)
+    self.assertFalse(factory.requires_string_keys())
+    self.assertEqual(factory.preallocate() is not None, two_phase)
+    for res in (
+        factory.build(None, keys, values),
+        _build(factory, keys, values),
+    ):
+      self.assertIs(type(res), type(expected))
+      self.assertEqual(res, expected)
+
+  def test_dict_arg_simple_namespace_non_string_keys_fail(self):
+    factory = PyKeyValueFactory.from_dict_arg(types.SimpleNamespace)
+    with self.assertRaisesRegex(TypeError, 'must be strings'):
+      _build(factory, [1], [2])
+
+  def test_from_arg_none(self):
+    self.assertIsNone(PyKeyValueFactory.from_obj_arg(None))
+    self.assertIsNone(PyKeyValueFactory.from_dict_arg(None))
+
+  def test_from_arg_errors(self):
+    with self.assertRaisesRegex(
+        TypeError, 'expecting obj_factory to be callable, got int'
+    ):
+      PyKeyValueFactory.from_obj_arg(1)
+    with self.assertRaisesRegex(
+        TypeError, 'expecting dict_factory to be callable, got int'
+    ):
+      PyKeyValueFactory.from_dict_arg(1)
+
   def test_custom_metaclass_call_uses_one_phase(self):
     calls = []
 

@@ -364,6 +364,43 @@ class OnePhaseFactory final : public PyKeyValueFactory {
   PyObjectPtr callable_;
 };
 
+absl::StatusOr<std::unique_ptr<PyKeyValueFactory> absl_nullable>
+MaybeMakeBuiltinFactory(PyObject* absl_nonnull callable, bool as_kwargs) {
+  arolla::python::DCheckPyGIL();
+  if (callable == reinterpret_cast<PyObject*>(&PyDict_Type)) {
+    return std::make_unique<DictFactory>();
+  }
+  if (as_kwargs) {
+    ASSIGN_OR_RETURN(PyObject * simple_namespace_type,
+                     GetSimpleNamespaceType());
+    if (callable == simple_namespace_type) {
+      return std::make_unique<SimpleNamespaceFactory>(
+          PyObjectPtr::NewRef(callable));
+    }
+  }
+  return nullptr;
+}
+
+absl::StatusOr<std::unique_ptr<PyKeyValueFactory> absl_nullable>
+MakeFactoryFromPyArg(PyObject* absl_nonnull arg, bool as_kwargs,
+                     absl::string_view param_name) {
+  arolla::python::DCheckPyGIL();
+  if (Py_IsNone(arg)) {
+    return nullptr;
+  }
+  if (!PyCallable_Check(arg)) {
+    return TypeError(absl::StrCat("expecting ", param_name,
+                                  " to be callable, got ",
+                                  Py_TYPE(arg)->tp_name));
+  }
+  ASSIGN_OR_RETURN(std::unique_ptr<PyKeyValueFactory> absl_nullable builtin,
+                   MaybeMakeBuiltinFactory(arg, as_kwargs));
+  if (builtin != nullptr) {
+    return builtin;
+  }
+  return std::make_unique<OnePhaseFactory>(PyObjectPtr::NewRef(arg), as_kwargs);
+}
+
 }  // namespace
 
 absl::StatusOr<PyObjectPtr absl_nullable> PreallocatePySequence(
@@ -441,31 +478,37 @@ PyKeyValueFactory::SimpleNamespace() {
   return factory.get();
 }
 
+absl::StatusOr<std::unique_ptr<PyKeyValueFactory> absl_nullable>
+PyKeyValueFactory::FromDictArg(PyObject* absl_nonnull arg) {
+  return MakeFactoryFromPyArg(arg, /*as_kwargs=*/false, "dict_factory");
+}
+
+absl::StatusOr<std::unique_ptr<PyKeyValueFactory> absl_nullable>
+PyKeyValueFactory::FromObjArg(PyObject* absl_nonnull arg) {
+  return MakeFactoryFromPyArg(arg, /*as_kwargs=*/true, "obj_factory");
+}
+
 absl::StatusOr<std::unique_ptr<PyKeyValueFactory> absl_nonnull>
 PyKeyValueFactory::ForTargetClass(PyObject* absl_nonnull target_class) {
   arolla::python::DCheckPyGIL();
   ASSIGN_OR_RETURN(PyObjectPtr decayed_class, DecayGenericAlias(target_class));
-  if (decayed_class.get() == reinterpret_cast<PyObject*>(&PyDict_Type)) {
-    return std::make_unique<DictFactory>();
+  const bool as_kwargs = !IsDictSubclass(decayed_class.get());
+  ASSIGN_OR_RETURN(std::unique_ptr<PyKeyValueFactory> absl_nullable builtin,
+                   MaybeMakeBuiltinFactory(decayed_class.get(), as_kwargs));
+  if (builtin != nullptr) {
+    return builtin;
   }
-  ASSIGN_OR_RETURN(PyObject * simple_namespace_type, GetSimpleNamespaceType());
-  if (decayed_class.get() == simple_namespace_type) {
-    return std::make_unique<SimpleNamespaceFactory>(std::move(decayed_class));
-  }
-  const bool requires_string_keys = !IsDictSubclass(decayed_class.get());
   if (SupportsTwoPhaseConstruction(decayed_class.get())) {
-    // Owned by this function for the lifetime of the process.
     static PyObject* init_attr = PyUnicode_InternFromString("__init__");
     PyObjectPtr init = arolla::python::PyType_LookupMemberOrNull(
         reinterpret_cast<PyTypeObject*>(decayed_class.get()), init_attr);
     if (init == nullptr) {
       return absl::InternalError("could not get __init__ of a class");
     }
-    return std::make_unique<TwoPhaseTypeFactory>(
-        std::move(decayed_class), std::move(init), requires_string_keys);
+    return std::make_unique<TwoPhaseTypeFactory>(std::move(decayed_class),
+                                                 std::move(init), as_kwargs);
   }
-  return std::make_unique<OnePhaseFactory>(std::move(decayed_class),
-                                           requires_string_keys);
+  return std::make_unique<OnePhaseFactory>(std::move(decayed_class), as_kwargs);
 }
 
 }  // namespace koladata::python

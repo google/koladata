@@ -15,6 +15,7 @@
 #include <Python.h>
 
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -87,6 +88,16 @@ PYBIND11_MODULE(testing_clib, m) {
                 PyKeyValueFactory::SimpleNamespace());
           },
           py::return_value_policy::reference)
+      .def_static("from_dict_arg",
+                  [](py::handle arg) -> std::unique_ptr<PyKeyValueFactory> {
+                    return arolla::python::pybind11_unstatus_or(
+                        PyKeyValueFactory::FromDictArg(arg.ptr()));
+                  })
+      .def_static("from_obj_arg",
+                  [](py::handle arg) -> std::unique_ptr<PyKeyValueFactory> {
+                    return arolla::python::pybind11_unstatus_or(
+                        PyKeyValueFactory::FromObjArg(arg.ptr()));
+                  })
       .def_static("for_target_class",
                   [](py::handle target_class) {
                     return arolla::python::pybind11_unstatus_or(
