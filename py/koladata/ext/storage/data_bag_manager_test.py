@@ -1479,6 +1479,151 @@ class DataBagManagerTest(parameterized.TestCase):
     # Verify that the global cache is still empty.
     self.assertEqual(global_cache.get_total_bytes_of_entries_in_cache(), 0)
 
+  def test_keep_only_bags_append_only_preserves_deps_readers_and_branches(self):
+    root_dir = self.create_tempdir().full_path
+    persistence_dir = os.path.join(root_dir, 'bags')
+    branch_dir = os.path.join(root_dir, 'branch')
+    o = kd.new(a=1)
+    bag0 = o.get_bag()
+    bag1 = kd.attrs(o, b=2)
+    bag2 = kd.new(c=3).get_bag()
+    bag3 = kd.new(d=4).get_bag()
+    custom_meta = any_pb2.Any()
+    custom_meta.Pack(metadata_pb2.DataBagMetadata(name='bag2-meta'))
+
+    manager = DataBagManager.create_new(persistence_dir)
+    manager.add_bags([
+        BagToAdd('bag0', bag0, dependencies=()),
+        BagToAdd('bag1', bag1, dependencies=('bag0',)),
+        BagToAdd('bag2', bag2, dependencies=(), custom_metadata=custom_meta),
+        BagToAdd('bag3', bag3, dependencies=('bag2',)),
+    ])
+    existing_reader = DataBagManager.create_from_dir(persistence_dir)
+    manager.create_branch({'bag1'}, output_dir=branch_dir)
+    files_before = set(os.listdir(persistence_dir))
+
+    # Passing only the leaf retains its transitive dependency `bag2` too.
+    manager.keep_only_bags(['bag3', 'bag3'])
+
+    self.assertEqual(manager.get_available_bag_names(), {'bag2', 'bag3'})
+    self.assertEqual(
+        manager.canonical_topological_sorting({'bag3', 'bag2'}),
+        ['bag2', 'bag3'],
+    )
+    self.assertEqual(
+        manager.get_custom_metadata({'bag2'}), {'bag2': custom_meta}
+    )
+    # Storage stays append-only: all prior bag and metadata files remain.
+    files_after = set(os.listdir(persistence_dir))
+    self.assertContainsSubset(files_before, files_after)
+    self.assertLen(files_after - files_before, 1)
+
+    reopened = DataBagManager.create_from_dir(persistence_dir)
+    self.assertEqual(reopened.get_available_bag_names(), {'bag2', 'bag3'})
+    self.assert_equivalent_bags(
+        reopened.get_minimal_bag({'bag3'}), kd.bags.updated(bag2, bag3)
+    )
+
+    # Clear the global cache so already-open reader and branch read from disk.
+    global_cache_lib.get_global_cache().clear()
+    self.assert_equivalent_bags(
+        existing_reader.get_minimal_bag({'bag1'}), kd.bags.updated(bag0, bag1)
+    )
+    branch_manager = DataBagManager.create_from_dir(branch_dir)
+    self.assert_equivalent_bags(
+        branch_manager.get_minimal_bag({'bag1'}), kd.bags.updated(bag0, bag1)
+    )
+
+  def test_keep_only_bags_keeps_transitive_deps_and_drops_dependents(self):
+    persistence_dir = self.create_tempdir().full_path
+    manager = DataBagManager.create_new(persistence_dir)
+    manager.add_bags([
+        BagToAdd('bag0', kd.new(a=1).get_bag(), dependencies=()),
+        BagToAdd('bag1', kd.new(b=2).get_bag(), dependencies=('bag0',)),
+        BagToAdd('bag2', kd.new(c=3).get_bag(), dependencies=('bag1',)),
+        BagToAdd('bag3', kd.new(d=4).get_bag(), dependencies=('bag2',)),
+    ])
+
+    manager.keep_only_bags(['bag2'])
+
+    expected = {'bag0', 'bag1', 'bag2'}
+    self.assertEqual(manager.get_available_bag_names(), expected)
+    reopened = DataBagManager.create_from_dir(persistence_dir)
+    self.assertEqual(reopened.get_available_bag_names(), expected)
+
+  def test_keep_only_bags_noop_and_empty(self):
+    persistence_dir = self.create_tempdir().full_path
+    manager = DataBagManager.create_new(persistence_dir)
+    manager.add_bags([
+        BagToAdd('bag0', kd.new(a=1).get_bag(), dependencies=()),
+        BagToAdd('bag1', kd.new(b=2).get_bag(), dependencies=('bag0',)),
+    ])
+    files_before = set(os.listdir(persistence_dir))
+
+    manager.keep_only_bags(['bag1'])
+    self.assertEqual(set(os.listdir(persistence_dir)), files_before)
+
+    manager.keep_only_bags([])
+    self.assertEqual(manager.get_available_bag_names(), set())
+    reopened = DataBagManager.create_from_dir(persistence_dir)
+    self.assertEqual(reopened.get_available_bag_names(), set())
+
+    files_empty = set(os.listdir(persistence_dir))
+    manager.keep_only_bags([])
+    self.assertEqual(set(os.listdir(persistence_dir)), files_empty)
+
+  def test_keep_only_bags_unknown_bag_raises(self):
+    persistence_dir = self.create_tempdir().full_path
+    manager = DataBagManager.create_new(persistence_dir)
+    manager.add_bags([
+        BagToAdd('bag0', kd.new(a=1).get_bag(), dependencies=()),
+        BagToAdd('bag1', kd.new(b=2).get_bag(), dependencies=('bag0',)),
+    ])
+    files_before = set(os.listdir(persistence_dir))
+
+    with self.assertRaisesRegex(
+        ValueError, re.escape("following bags are not available: ['missing']")
+    ):
+      manager.keep_only_bags({'bag1', 'missing'})
+
+    self.assertEqual(manager.get_available_bag_names(), {'bag0', 'bag1'})
+    self.assertEqual(set(os.listdir(persistence_dir)), files_before)
+
+  def test_keep_only_bags_concurrent_writer_conflict(self):
+    persistence_dir = self.create_tempdir().full_path
+    manager1 = DataBagManager.create_new(persistence_dir)
+    manager1.add_bags(
+        [BagToAdd('bag0', kd.new(a=1).get_bag(), dependencies=())]
+    )
+    manager2 = DataBagManager.create_from_dir(persistence_dir)
+
+    manager1.add_bags(
+        [BagToAdd('bag1', kd.new(b=2).get_bag(), dependencies=())]
+    )
+    with self.assertRaisesRegex(ValueError, 'already present'):
+      manager2.keep_only_bags([])
+    self.assertEqual(manager2.get_available_bag_names(), {'bag0'})
+
+  def test_keep_only_bags_readd_same_name_with_cache(self):
+    global_cache_lib.get_global_cache().clear()
+    persistence_dir = self.create_tempdir().full_path
+    manager = DataBagManager.create_new(persistence_dir)
+    bag_v1 = kd.new(a=1).get_bag()
+    bag_v2 = kd.new(a=2).get_bag()
+
+    manager.add_bags([BagToAdd('bag0', bag_v1, dependencies=())])
+    existing_reader = DataBagManager.create_from_dir(persistence_dir)
+    self.assert_equivalent_bags(manager.get_minimal_bag({'bag0'}), bag_v1)
+
+    manager.keep_only_bags([])
+    manager.add_bags([BagToAdd('bag0', bag_v2, dependencies=())])
+    self.assert_equivalent_bags(manager.get_minimal_bag({'bag0'}), bag_v2)
+    self.assert_equivalent_bags(
+        existing_reader.get_minimal_bag({'bag0'}), bag_v1
+    )
+    reopened = DataBagManager.create_from_dir(persistence_dir)
+    self.assert_equivalent_bags(reopened.get_minimal_bag({'bag0'}), bag_v2)
+
 
 if __name__ == '__main__':
   absltest.main()

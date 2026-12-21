@@ -54,8 +54,8 @@ class DataBagManager:
   * Instances are not thread-safe.
   * Multiple instances can be created for the same persistence directory:
     * Multiple readers are allowed.
-    * The effects of write operations (calls to add_bags()) are not propagated
-      to other instances that already exist.
+    * The effects of write operations (calls to add_bags() or keep_only_bags())
+      are not propagated to other instances that already exist.
     * Concurrent writers are not allowed. A write operation will fail if the
       state of the persistence directory was modified in the meantime by another
       instance.
@@ -94,10 +94,10 @@ class DataBagManager:
   This class is not thread-safe. When an instance is created for a persistence
   directory that is already populated, then the instance is initialized with
   the current state found in the persistence directory at that point in time.
-  Write operations (calls to add_bags()) by other instances for the same
-  persistence directory are not propagated to this instance. A write operation
-  will fail if the state of the persistence directory was modified in the
-  meantime by another instance.
+  Write operations (calls to add_bags() or keep_only_bags()) by other instances
+  for the same persistence directory are not propagated to this instance. A
+  write operation will fail if the state of the persistence directory was
+  modified in the meantime by another instance.
   """
 
   _persistence_dir: str
@@ -338,6 +338,50 @@ class DataBagManager:
       available_bag_names.add(bag_name)
 
     self._add_bags(bags_to_add)
+
+  def keep_only_bags(self, bag_names: Collection[str]) -> None:
+    """Keeps only `bag_names` and their transitive dependencies in metadata.
+
+    Writes a new metadata revision omitting all other bags without deleting any
+    files, keeping storage append-only. Previously written bag files and earlier
+    metadata files remain on disk, so already-open `DataBagManager` instances
+    and branches created via `create_branch()` stay valid. Instances
+    subsequently created via `create_from_dir()` will only see the retained
+    bags, i.e. the union of `bag_names` and their transitive dependencies. Other
+    bag names are freed up and may be used later in calls to `add_bags()`. If
+    all currently available bags are already in the retained closure, this is a
+    no-op.
+
+    Concurrent writers are detected and rejected via `metadata_update_number`,
+    matching `add_bags()`, leaving this instance unchanged on conflict.
+
+    Args:
+      bag_names: Names of the bags to retain (along with their transitive
+        dependencies). Must be a subset of `get_available_bag_names()`. Empty
+        input omits all bags from metadata.
+
+    Raises:
+      ValueError: If any name is not in `get_available_bag_names()`, or if a
+        concurrent metadata update is detected before rename (a concurrent
+        rename race may instead raise a filesystem error, matching
+        `add_bags()`).
+    """
+    bags_to_keep = self._get_dependency_closure(
+        bag_names, with_all_dependents=False
+    )
+    if len(bags_to_keep) == len(self._metadata.data_bag_metadata):
+      return
+
+    new_metadata = metadata_pb2.DataBagManagerMetadata(
+        version=self._metadata.version,
+        metadata_update_number=self._metadata.metadata_update_number + 1,
+    )
+    for m in self._metadata.data_bag_metadata:
+      if m.name in bags_to_keep:
+        new_metadata.data_bag_metadata.append(m)
+
+    _persist_metadata(self._fs, self._persistence_dir, new_metadata)
+    self._metadata = new_metadata
 
   def get_minimal_bag(
       self,
