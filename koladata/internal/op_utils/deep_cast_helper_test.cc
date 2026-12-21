@@ -269,10 +269,11 @@ class DeepCastHelperDbTest : public ::testing::TestWithParam<DbParam> {
   absl::StatusOr<std::vector<RecordedTransition>> ChildrenOfObjects(
       const DataBagImplPtr& db, const DataSliceImpl& objects,
       const DataSliceImpl& object_schemas, const DataItem& target_schema,
-      DeepCastParams params = {}) {
+      DeepCastParams params = {},
+      const DataBagImplPtr& target_schema_db = nullptr) {
     return CollectTransitions(
-        GetParam(), db, db, params,
-        [&](DeepCastHelper& helper, DeepCastHelper::ChildCallback cb) {
+        GetParam(), db, target_schema_db != nullptr ? target_schema_db : db,
+        params, [&](DeepCastHelper& helper, DeepCastHelper::ChildCallback cb) {
           return helper.ForEachChildOfObjects(objects, object_schemas,
                                               target_schema, cb);
         });
@@ -891,6 +892,9 @@ TEST_P(DeepCastHelperDbTest, IsDictAsEntity) {
                     IsOkAndHolds(false));
         EXPECT_THAT(helper.IsDictAsEntity(dict_schema, list_schema),
                     IsOkAndHolds(false));
+        EXPECT_THAT(
+            helper.IsDictAsEntity(dict_schema, DataItem(schema::kObject)),
+            IsOkAndHolds(false));
         EXPECT_THAT(helper.IsDictAsEntity(entity_schema, entity_schema),
                     IsOkAndHolds(false));
         EXPECT_THAT(helper.IsDictAsEntity(list_schema, entity_schema),
@@ -900,6 +904,144 @@ TEST_P(DeepCastHelperDbTest, IsDictAsEntity) {
                              HasSubstr("has unexpected attributes")));
         return absl::OkStatus();
       }));
+}
+
+TEST_P(DeepCastHelperTest, ForEachChildOfEntitiesToObject) {
+  auto db = DataBagImpl::CreateEmptyDatabag();
+  auto empty_target_db = DataBagImpl::CreateEmptyDatabag();
+  auto entities = AllocateEmptyObjects(2);
+  auto lists = AllocateEmptyLists(2);
+  auto unset_lists = AllocateEmptyLists(1);
+  auto dicts = AllocateEmptyDicts(2);
+  auto empty_dicts = AllocateEmptyDicts(1);
+  auto entity_schema = AllocateSchema();
+  auto empty_entity_schema = AllocateSchema();
+  auto list_schema = AllocateSchema();
+  auto dict_schema = AllocateSchema();
+
+  SetDataTriples(*db,
+                 {{entities[0], {{"x", DataItem(1)}, {"y", TextItem("a")}}},
+                  {entities[1], {{"x", DataItem(2)}}}});
+  ASSERT_OK(db->ExtendList(lists[0], CreateSlice<int>({10, 20})));
+  ASSERT_OK(db->ExtendList(lists[1], CreateSlice<int>({30})));
+  ASSERT_OK(db->SetInDict(dicts[0], TextItem("k1"), DataItem(5)));
+  SetSchemaTriples(
+      *db,
+      {{entity_schema,
+        {{"x", DataItem(schema::kInt32)}, {"y", DataItem(schema::kString)}}},
+       {list_schema,
+        {{schema::kListItemsSchemaAttr, DataItem(schema::kInt32)}}},
+       {dict_schema,
+        {{schema::kDictKeysSchemaAttr, DataItem(schema::kString)},
+         {schema::kDictValuesSchemaAttr, DataItem(schema::kInt32)}}}});
+
+  // Entity (populated, empty slice, and 0-attr schema).
+  EXPECT_THAT(ChildrenOfEntities(db, empty_target_db, entities, entity_schema,
+                                 DataItem(schema::kObject)),
+              IsOkAndHolds(UnorderedElementsAre(
+                  EntityAttrTransitionIs(
+                      IsEquivalentTo(entities), "x",
+                      IsEquivalentTo(CreateSlice<int>({1, 2})),
+                      DataItem(schema::kInt32), DataItem(schema::kObject)),
+                  EntityAttrTransitionIs(
+                      IsEquivalentTo(entities), "y",
+                      IsEquivalentTo(Slice({TextItem("a"), DataItem()})),
+                      DataItem(schema::kString), DataItem(schema::kObject)))));
+  EXPECT_THAT(ChildrenOfEntities(db, empty_target_db,
+                                 DataSliceImpl::CreateEmptyAndUnknownType(0),
+                                 entity_schema, DataItem(schema::kObject)),
+              IsOkAndHolds(UnorderedElementsAre(
+                  EntityAttrTransitionIs(Property(&DataSliceImpl::size, 0), "x",
+                                         Property(&DataSliceImpl::size, 0),
+                                         DataItem(schema::kInt32),
+                                         DataItem(schema::kObject)),
+                  EntityAttrTransitionIs(Property(&DataSliceImpl::size, 0), "y",
+                                         Property(&DataSliceImpl::size, 0),
+                                         DataItem(schema::kString),
+                                         DataItem(schema::kObject)))));
+  EXPECT_THAT(
+      ChildrenOfEntities(db, empty_target_db, entities, empty_entity_schema,
+                         DataItem(schema::kObject)),
+      IsOkAndHolds(IsEmpty()));
+
+  // List (populated and unset).
+  EXPECT_THAT(
+      ChildrenOfEntities(db, empty_target_db, lists, list_schema,
+                         DataItem(schema::kObject)),
+      IsOkAndHolds(ElementsAre(ListTransitionIs(
+          IsEquivalentTo(lists), IsEquivalentTo(CreateSlice<int>({10, 20, 30})),
+          Optional(_), DataItem(schema::kInt32), DataItem(schema::kObject)))));
+  EXPECT_THAT(ChildrenOfEntities(db, empty_target_db, unset_lists, list_schema,
+                                 DataItem(schema::kObject)),
+              IsOkAndHolds(ElementsAre(ListTransitionIs(
+                  Property(&DataSliceImpl::size, 0),
+                  Property(&DataSliceImpl::size, 0), Eq(std::nullopt),
+                  DataItem(schema::kInt32), DataItem(schema::kObject)))));
+
+  // Dict (populated and empty).
+  EXPECT_THAT(ChildrenOfEntities(db, empty_target_db, dicts, dict_schema,
+                                 DataItem(schema::kObject)),
+              IsOkAndHolds(ElementsAre(DictTransitionIs(
+                  IsEquivalentTo(Slice({dicts[0]})),
+                  IsEquivalentTo(Slice({TextItem("k1")})),
+                  IsEquivalentTo(CreateSlice<int>({5})),
+                  DataItem(schema::kString), DataItem(schema::kInt32),
+                  DataItem(schema::kObject), DataItem(schema::kObject)))));
+  EXPECT_THAT(
+      ChildrenOfEntities(db, empty_target_db, empty_dicts, dict_schema,
+                         DataItem(schema::kObject)),
+      IsOkAndHolds(ElementsAre(DictTransitionIs(
+          Property(&DataSliceImpl::size, 0), Property(&DataSliceImpl::size, 0),
+          Property(&DataSliceImpl::size, 0), DataItem(schema::kString),
+          DataItem(schema::kInt32), DataItem(schema::kObject),
+          DataItem(schema::kObject)))));
+}
+
+TEST_P(DeepCastHelperDbTest, ForEachChildOfObjectsToObject) {
+  auto db = DataBagImpl::CreateEmptyDatabag();
+  auto empty_target_db = DataBagImpl::CreateEmptyDatabag();
+  DataSliceImpl objs = DataSliceImpl::AllocateEmptyObjects(3);
+  AllocationId schema_alloc = AllocateExplicitSchemas(4);
+  DataSliceImpl obj_schemas = Slice({DataItem(schema_alloc.ObjectByOffset(0)),
+                                     DataItem(schema_alloc.ObjectByOffset(1)),
+                                     DataItem(schema_alloc.ObjectByOffset(2))});
+  DataItem metadata_obj(AllocateSingleObject());
+
+  DeepOpTest::SetDataTriples(
+      *db, {{objs[0], {{"x", DataItem(1)}}},
+            {objs[1], {{"x", TextItem("2")}}},
+            {objs[2], {{"x", DataItem(3)}, {"y", DataItem(9)}}}});
+  DeepOpTest::SetSchemaTriples(
+      *db,
+      {{obj_schemas[0],
+        {{"x", DataItem(schema::kInt32)},
+         {schema::kSchemaMetadataAttr, metadata_obj},
+         {"removed", DataItem(schema::kInt32)}}},
+       {obj_schemas[1], {{"x", DataItem(schema::kString)}}},
+       {obj_schemas[2],
+        {{"x", DataItem(schema::kInt32)}, {"y", DataItem(schema::kInt32)}}}});
+  ASSERT_OK(db->DelSchemaAttr(obj_schemas[0], "removed"));
+
+  EXPECT_THAT(ChildrenOfObjects(db, objs, obj_schemas,
+                                DataItem(schema::kObject), {}, empty_target_db),
+              IsOkAndHolds(UnorderedElementsAre(
+                  EntityAttrTransitionIs(
+                      IsEquivalentTo(Slice({objs[0], objs[2]})), "x",
+                      IsEquivalentTo(DeepOpTest::CreateSlice<int>({1, 3})),
+                      DataItem(schema::kInt32), DataItem(schema::kObject)),
+                  EntityAttrTransitionIs(IsEquivalentTo(Slice({objs[1]})), "x",
+                                         IsEquivalentTo(Slice({TextItem("2")})),
+                                         DataItem(schema::kString),
+                                         DataItem(schema::kObject)),
+                  EntityAttrTransitionIs(
+                      IsEquivalentTo(Slice({objs[2]})), "y",
+                      IsEquivalentTo(DeepOpTest::CreateSlice<int>({9})),
+                      DataItem(schema::kInt32), DataItem(schema::kObject)))));
+
+  EXPECT_THAT(ChildrenOfObjects(db, DataSliceImpl::CreateEmptyAndUnknownType(0),
+                                DataSliceImpl::CreateEmptyAndUnknownType(0),
+                                DataItem(schema::kObject), {}, empty_target_db),
+              IsOkAndHolds(IsEmpty()));
 }
 }  // namespace
 }  // namespace koladata::internal::deep_cast_internal

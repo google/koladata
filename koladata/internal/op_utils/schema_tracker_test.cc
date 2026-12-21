@@ -30,6 +30,7 @@ namespace koladata::internal {
 namespace {
 
 using ::absl_testing::StatusIs;
+using ::testing::AllOf;
 using ::testing::HasSubstr;
 
 TEST(SchemaTrackerTest, SetSchemaCheckNoConflictsSliceBasic) {
@@ -134,17 +135,81 @@ TEST(SchemaTrackerTest, SetSchemaCheckNoConflictsSliceEmptyAndInvalidInputs) {
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("expected ObjectId slice")));
 
-  // Missing or non-ObjectId schema returns error.
+  // Missing or unsupported non-ObjectId schema returns error.
   EXPECT_THAT(tracker.SetSchemaCheckNoConflicts(obj_ds, DataItem()),
               StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("expected ObjectId schema")));
+                       HasSubstr("expected ObjectId or OBJECT schema")));
   EXPECT_THAT(
-      tracker.SetSchemaCheckNoConflicts(obj_ds, DataItem(schema::kObject)),
+      tracker.SetSchemaCheckNoConflicts(obj_ds, DataItem(schema::kInt32)),
       StatusIs(absl::StatusCode::kInvalidArgument,
-               HasSubstr("expected ObjectId schema")));
+               HasSubstr("expected ObjectId or OBJECT schema")));
   EXPECT_THAT(tracker.SetSchemaCheckNoConflicts(obj_ds, int_ds),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("expected ObjectId schemas slice")));
+}
+
+TEST(SchemaTrackerTest, SetSchemaCheckNoConflictsObjectSchema) {
+  SchemaTracker tracker;
+  AllocationId alloc = Allocate(4);
+  auto obj0 = alloc.ObjectByOffset(0);
+  auto obj1 = alloc.ObjectByOffset(1);
+  auto ds0 = DataSliceImpl::Create(arolla::CreateDenseArray<ObjectId>({obj0}));
+  auto ds1 = DataSliceImpl::Create(arolla::CreateDenseArray<ObjectId>({obj1}));
+  auto ds_both =
+      DataSliceImpl::Create(arolla::CreateDenseArray<ObjectId>({obj0, obj1}));
+  DataItem struct_schema(AllocateExplicitSchema());
+  DataItem object_schema(schema::kObject);
+
+  // Track OBJECT schema on obj0 and struct schema on obj1 (same big allocation,
+  // creating a mixed existing_schemas slice when queried together).
+  EXPECT_OK(tracker.SetSchemaCheckNoConflicts(ds0, object_schema));
+  EXPECT_OK(tracker.SetSchemaCheckNoConflicts(ds0, object_schema));
+  EXPECT_OK(tracker.SetSchemaCheckNoConflicts(ds1, struct_schema));
+
+  ASSERT_OK_AND_ASSIGN(auto recorded, tracker.GetSchemas(ds_both));
+  EXPECT_EQ(recorded[0], object_schema);
+  EXPECT_EQ(recorded[1], struct_schema);
+
+  auto is_object_conflict =
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               AllOf(HasSubstr("multiple schemas found"), HasSubstr("OBJECT")));
+
+  // Conflicts between OBJECT and struct schema in both directions report
+  // "OBJECT" natively (and pinpoint the conflicting object past matching or
+  // unseen leading entries).
+  EXPECT_THAT(tracker.SetSchemaCheckNoConflicts(ds_both, struct_schema),
+              is_object_conflict);
+  EXPECT_THAT(
+      tracker.SetSchemaCheckNoConflicts(ds_both, object_schema),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               AllOf(HasSubstr("multiple schemas found"),
+                     HasSubstr(ObjectIdStr(obj1)), HasSubstr("OBJECT"))));
+  auto ds_unseen_and_obj0 = DataSliceImpl::Create(
+      arolla::CreateDenseArray<ObjectId>({alloc.ObjectByOffset(2), obj0}));
+  EXPECT_THAT(
+      tracker.SetSchemaCheckNoConflicts(ds_unseen_and_obj0, struct_schema),
+      is_object_conflict);
+
+  // Per-object ObjectId schemas slice also detects conflict with OBJECT.
+  EXPECT_THAT(tracker.SetSchemaCheckNoConflicts(
+                  ds_both, DataSliceImpl::Create(2, struct_schema)),
+              is_object_conflict);
+
+  // Full big allocation with OBJECT schema uses SetAttrFullAlloc and detects
+  // conflicts.
+  AllocationId full_alloc = Allocate(4);
+  auto full_ds = DataSliceImpl::ObjectsFromAllocation(full_alloc, 4);
+  EXPECT_OK(tracker.SetSchemaCheckNoConflicts(full_ds, object_schema));
+  EXPECT_OK(tracker.SetSchemaCheckNoConflicts(full_ds, object_schema));
+  EXPECT_THAT(tracker.SetSchemaCheckNoConflicts(full_ds, struct_schema),
+              is_object_conflict);
+
+  // DataItem overload supports OBJECT and detects conflicts.
+  DataItem item(AllocateSingleObject());
+  EXPECT_OK(tracker.SetSchemaCheckNoConflicts(item, object_schema));
+  EXPECT_OK(tracker.SetSchemaCheckNoConflicts(item, object_schema));
+  EXPECT_THAT(tracker.SetSchemaCheckNoConflicts(item, struct_schema),
+              is_object_conflict);
 }
 
 TEST(SchemaTrackerTest, SetSchemaCheckNoConflictsFullAllocation) {
@@ -242,10 +307,13 @@ TEST(SchemaTrackerTest, SetSchemaCheckNoConflictsItemBasic) {
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("expected ObjectId")));
 
-  // Missing schema returns error.
+  // Missing or unsupported schema returns error.
   EXPECT_THAT(tracker.SetSchemaCheckNoConflicts(item, DataItem()),
               StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("expected ObjectId schema")));
+                       HasSubstr("expected ObjectId or OBJECT schema")));
+  EXPECT_THAT(tracker.SetSchemaCheckNoConflicts(item, DataItem(schema::kInt32)),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("expected ObjectId or OBJECT schema")));
 }
 
 TEST(SchemaTrackerTest, ObjectSchemaMaskTracking) {

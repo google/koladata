@@ -48,7 +48,8 @@ struct DeepCastParams {
 namespace deep_cast_internal {
 
 // Read-only vectorized traversal helper for DeepCastOp that aligns source
-// data/schemas in `src_db` with target struct schemas in `target_schema_db`.
+// data/schemas in `src_db` with target schemas in `target_schema_db` (or
+// `schema::kObject` for recursive OBJECT conversion).
 //
 // Analogous to `vectorized_traverser_internal::VectorizedTraverseHelper`,
 // specialized for paired two-schema deep casting:
@@ -80,20 +81,19 @@ class DeepCastHelper {
   };
 
   struct ListTransition {
-    DataSliceImpl lists;
-    DataSliceImpl present_lists;  // Empty if `lists` is empty or all unset.
-    DataSliceImpl items;          // Empty if `lists` is empty or all unset.
+    DataSliceImpl
+        present_lists;    // Empty if input lists are empty or all unset.
+    DataSliceImpl items;  // Empty if input lists are empty or all unset.
     std::optional<arolla::DenseArrayEdge> edge;  // nullopt if empty/unset.
     DataItem src_item_schema;
     DataItem target_item_schema;
   };
 
   struct DictTransition {
-    DataSliceImpl dicts;
     DataSliceImpl
-        expanded_dicts;    // Empty if `dicts` is empty or has no entries.
-    DataSliceImpl keys;    // Empty if `dicts` is empty or has no entries.
-    DataSliceImpl values;  // Empty if `dicts` is empty or has no entries.
+        expanded_dicts;    // Empty if input dicts are empty or have no entries.
+    DataSliceImpl keys;    // Empty if input dicts are empty or have no entries.
+    DataSliceImpl values;  // Empty if input dicts are empty or have no entries.
     DataItem src_keys_schema;
     DataItem src_values_schema;
     DataItem target_keys_schema;
@@ -137,8 +137,8 @@ class DeepCastHelper {
   // a dict schema in `src_db`, and `target_schema` is an entity schema in
   // `target_schema_db`.
   //
-  // Precondition: `src_schema` and `target_schema` are non-`NoFollow` struct
-  // schemas.
+  // Precondition: `src_schema` is a non-`NoFollow` struct schema, and
+  // `target_schema` is a non-`NoFollow` struct schema or `schema::kObject`.
   absl::StatusOr<bool> IsDictAsEntity(const DataItem& src_schema,
                                       const DataItem& target_schema) const;
 
@@ -160,20 +160,21 @@ class DeepCastHelper {
   //   `ObjectGroup::Kind::kBigAlloc` group (`object_schemas` are entity schemas
   //   — not list or dict schemas — from a single big allocation, as guaranteed
   //   by `ForEachObjectGroup`).
-  // - `target_schema` is a non-`NoFollow` struct schema.
+  // - `target_schema` is a non-`NoFollow` struct schema or `schema::kObject`.
   absl::Status ForEachChildOfObjects(const DataSliceImpl& objects,
                                      const DataSliceImpl& object_schemas,
                                      const DataItem& target_schema,
                                      ChildCallback callback);
 
   // Enumerates aligned child transitions for a uniform struct `src_schema`
-  // matched against struct `target_schema`. When `entities` is empty
-  // (`size() == 0`), performs static schema-only validation (transitions carry
-  // empty object/list/dict slices).
+  // matched against `target_schema` (struct or `schema::kObject`). When
+  // `entities` is empty (`size() == 0`), performs static schema-only validation
+  // (transitions carry empty object/list/dict slices).
   //
   // Preconditions:
   // - `entities` is a dense `ObjectId` slice (or empty).
-  // - `src_schema` and `target_schema` are non-`NoFollow` struct schemas.
+  // - `src_schema` is a non-`NoFollow` struct schema.
+  // - `target_schema` is a non-`NoFollow` struct schema or `schema::kObject`.
   absl::Status ForEachChildOfEntities(const DataSliceImpl& entities,
                                       const DataItem& src_schema,
                                       const DataItem& target_schema,

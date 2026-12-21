@@ -56,12 +56,12 @@ absl::string_view SchemaKindName(const EntitySchemaInfo& info) {
 absl::StatusOr<bool> DeepCastHelper::IsDictAsEntity(
     const DataItem& src_schema, const DataItem& target_schema) const {
   DCHECK(src_schema.is_struct_schema());
-  DCHECK(target_schema.is_struct_schema());
   DCHECK(!src_schema.value<ObjectId>().IsNoFollowSchema());
-  DCHECK(!target_schema.value<ObjectId>().IsNoFollowSchema());
-  if (!params_.allow_dict_as_entity) {
+  if (!params_.allow_dict_as_entity || target_schema == schema::kObject) {
     return false;
   }
+  DCHECK(target_schema.is_struct_schema());
+  DCHECK(!target_schema.value<ObjectId>().IsNoFollowSchema());
   ASSIGN_OR_RETURN(EntitySchemaInfo src_info,
                    GetEntitySchemaInfo(src_schema, src_db_, src_fb_));
   if (!std::holds_alternative<DictSchemaInfo>(src_info)) {
@@ -137,13 +137,51 @@ absl::Status DeepCastHelper::ForEachChildOfObjects(
   DCHECK_EQ(objects.size(), object_schemas.size());
   DCHECK_EQ(objects.present_count(), objects.size());
   DCHECK_EQ(object_schemas.present_count(), object_schemas.size());
-  DCHECK(target_schema.is_struct_schema());
-  DCHECK(!target_schema.value<ObjectId>().IsNoFollowSchema());
+  DCHECK(target_schema == schema::kObject ||
+         (target_schema.is_struct_schema() &&
+          !target_schema.value<ObjectId>().IsNoFollowSchema()));
   if (objects.size() == 0) {
     return absl::OkStatus();
   }
   DCHECK_EQ(objects.dtype(), arolla::GetQType<ObjectId>());
   DCHECK_EQ(object_schemas.dtype(), arolla::GetQType<ObjectId>());
+  auto emit_attr_groups = [&](absl::string_view attr_name,
+                              DataSliceImpl attr_schemas,
+                              const DataItem& target_attr_schema) {
+    return group_by_.ByKeys(std::move(attr_schemas))
+        .Split(objects)
+        .ForEach([&](const DataItem& src_attr_schema,
+                     DataSliceImpl group_objects) -> absl::Status {
+          ASSIGN_OR_RETURN(DataSliceImpl values,
+                           src_db_.GetAttr(group_objects, attr_name, src_fb_));
+          return callback(
+              EntityAttrTransition{.objects = std::move(group_objects),
+                                   .attr_name = attr_name,
+                                   .values = std::move(values),
+                                   .src_attr_schema = src_attr_schema,
+                                   .target_attr_schema = target_attr_schema});
+        });
+  };
+  if (target_schema == schema::kObject) {
+    ASSIGN_OR_RETURN(std::vector<DataItem> attr_name_items,
+                     GetSchemasAttrNames(object_schemas, src_db_, src_fb_));
+    for (const DataItem& name_item : attr_name_items) {
+      if (IsSchemaAnnotationAttrName(name_item)) {
+        continue;
+      }
+      absl::string_view attr_name = name_item.value<arolla::Text>().view();
+      ASSIGN_OR_RETURN(DataSliceImpl attr_schemas,
+                       src_db_.GetSchemaAttrAllowMissing(object_schemas,
+                                                         attr_name, src_fb_));
+      if (attr_schemas.present_count() == 0) {
+        continue;
+      }
+      RETURN_IF_ERROR(emit_attr_groups(attr_name, std::move(attr_schemas),
+                                       DataItem(schema::kObject)));
+    }
+    return absl::OkStatus();
+  }
+
   ASSIGN_OR_RETURN(
       EntitySchemaInfo target_info,
       GetEntitySchemaInfo(target_schema, target_schema_db_, target_schema_fb_));
@@ -214,22 +252,8 @@ absl::Status DeepCastHelper::ForEachChildOfObjects(
         *absl::c_min_element(target_attr_names)));
   }
   for (PendingAttr& attr : pending_attrs) {
-    const DataItem target_attr_schema = std::move(attr.target_attr_schema);
-    RETURN_IF_ERROR(
-        group_by_.ByKeys(std::move(attr.attr_schemas))
-            .Split(objects)
-            .ForEach([&](const DataItem& src_attr_schema,
-                         DataSliceImpl group_objects) -> absl::Status {
-              ASSIGN_OR_RETURN(
-                  DataSliceImpl values,
-                  src_db_.GetAttr(group_objects, attr.attr_name, src_fb_));
-              return callback(EntityAttrTransition{
-                  .objects = std::move(group_objects),
-                  .attr_name = attr.attr_name,
-                  .values = std::move(values),
-                  .src_attr_schema = src_attr_schema,
-                  .target_attr_schema = target_attr_schema});
-            }));
+    RETURN_IF_ERROR(emit_attr_groups(
+        attr.attr_name, std::move(attr.attr_schemas), attr.target_attr_schema));
   }
   return absl::OkStatus();
 }
@@ -241,11 +265,40 @@ absl::Status DeepCastHelper::ForEachChildOfEntities(
   DCHECK(entities.size() == 0 ||
          entities.dtype() == arolla::GetQType<ObjectId>());
   DCHECK(src_schema.is_struct_schema());
-  DCHECK(target_schema.is_struct_schema());
   DCHECK(!src_schema.value<ObjectId>().IsNoFollowSchema());
-  DCHECK(!target_schema.value<ObjectId>().IsNoFollowSchema());
   ASSIGN_OR_RETURN(EntitySchemaInfo src_info,
                    GetEntitySchemaInfo(src_schema, src_db_, src_fb_));
+  if (target_schema == schema::kObject) {
+    if (const auto* src_list = std::get_if<ListSchemaInfo>(&src_info)) {
+      return ForEachListItems(entities, src_list->item_schema,
+                              DataItem(schema::kObject), callback);
+    }
+    if (const auto* src_dict = std::get_if<DictSchemaInfo>(&src_info)) {
+      return ForEachDictEntries(
+          entities, src_dict->keys_schema, src_dict->values_schema,
+          DataItem(schema::kObject), DataItem(schema::kObject), callback);
+    }
+    const auto& src_entity = std::get<ObjectSchemaInfo>(src_info);
+    for (const DataItem& name_item : src_entity.attr_names) {
+      absl::string_view attr_name = name_item.value<arolla::Text>().view();
+      ASSIGN_OR_RETURN(DataItem src_attr_schema,
+                       src_db_.GetSchemaAttr(src_schema, attr_name, src_fb_));
+      DataSliceImpl values;
+      if (entities.size() > 0) {
+        ASSIGN_OR_RETURN(values, src_db_.GetAttr(entities, attr_name, src_fb_));
+      }
+      RETURN_IF_ERROR(callback(EntityAttrTransition{
+          .objects = entities,
+          .attr_name = attr_name,
+          .values = std::move(values),
+          .src_attr_schema = std::move(src_attr_schema),
+          .target_attr_schema = DataItem(schema::kObject)}));
+    }
+    return absl::OkStatus();
+  }
+
+  DCHECK(target_schema.is_struct_schema());
+  DCHECK(!target_schema.value<ObjectId>().IsNoFollowSchema());
   ASSIGN_OR_RETURN(
       EntitySchemaInfo target_info,
       GetEntitySchemaInfo(target_schema, target_schema_db_, target_schema_fb_));
@@ -291,8 +344,7 @@ absl::Status DeepCastHelper::ForEachListItems(
   // Covers both empty `lists` slices and list IDs that are all unset in
   // `src_db_`.
   if (list_presence.IsAllMissing()) {
-    return callback(ListTransition{.lists = lists,
-                                   .src_item_schema = src_item_schema,
+    return callback(ListTransition{.src_item_schema = src_item_schema,
                                    .target_item_schema = target_item_schema});
   }
   DataSliceImpl present_lists = lists;
@@ -304,8 +356,7 @@ absl::Status DeepCastHelper::ForEachListItems(
   ASSIGN_OR_RETURN(
       (auto [items, edge]),
       src_db_.ExplodeLists(present_lists, DataBagImpl::ListRange(), src_fb_));
-  return callback(ListTransition{.lists = lists,
-                                 .present_lists = std::move(present_lists),
+  return callback(ListTransition{.present_lists = std::move(present_lists),
                                  .items = std::move(items),
                                  .edge = std::move(edge),
                                  .src_item_schema = src_item_schema,
@@ -320,8 +371,7 @@ absl::Status DeepCastHelper::ForEachDictEntries(
   // Covers both empty `dicts` slices and dicts with no entries.
   if (keys.size() == 0) {
     return callback(
-        DictTransition{.dicts = dicts,
-                       .src_keys_schema = src_keys_schema,
+        DictTransition{.src_keys_schema = src_keys_schema,
                        .src_values_schema = src_values_schema,
                        .target_keys_schema = target_keys_schema,
                        .target_values_schema = target_values_schema});
@@ -333,8 +383,7 @@ absl::Status DeepCastHelper::ForEachDictEntries(
       std::move(expanded_dicts_arr), dicts.allocation_ids());
   ASSIGN_OR_RETURN(DataSliceImpl values,
                    src_db_.GetFromDict(expanded_dicts, keys, src_fb_));
-  return callback(DictTransition{.dicts = dicts,
-                                 .expanded_dicts = std::move(expanded_dicts),
+  return callback(DictTransition{.expanded_dicts = std::move(expanded_dicts),
                                  .keys = std::move(keys),
                                  .values = std::move(values),
                                  .src_keys_schema = src_keys_schema,
@@ -431,15 +480,10 @@ absl::Status DeepCastHelper::ForEachEntityAttr(
                                                      target_schema_fb_));
     ASSIGN_OR_RETURN(DataItem src_attr_schema,
                      src_db_.GetSchemaAttr(src_schema, attr_name, src_fb_));
-    if (entities.size() == 0) {
-      RETURN_IF_ERROR(callback(EntityAttrTransition{
-          .attr_name = attr_name,
-          .src_attr_schema = std::move(src_attr_schema),
-          .target_attr_schema = std::move(target_attr_schema)}));
-      continue;
+    DataSliceImpl values;
+    if (entities.size() > 0) {
+      ASSIGN_OR_RETURN(values, src_db_.GetAttr(entities, attr_name, src_fb_));
     }
-    ASSIGN_OR_RETURN(DataSliceImpl values,
-                     src_db_.GetAttr(entities, attr_name, src_fb_));
     RETURN_IF_ERROR(callback(EntityAttrTransition{
         .objects = entities,
         .attr_name = attr_name,

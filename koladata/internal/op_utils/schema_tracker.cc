@@ -15,7 +15,6 @@
 #include "koladata/internal/op_utils/schema_tracker.h"
 
 #include <cstdint>
-#include <utility>
 
 #include "absl/status/status.h"
 #include "arolla/util/status_macros_backport.h"
@@ -23,17 +22,22 @@
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "arolla/dense_array/dense_array.h"
-#include "arolla/dense_array/ops/dense_ops.h"
 #include "arolla/qtype/qtype_traits.h"
 #include "koladata/internal/data_item.h"
 #include "koladata/internal/data_slice.h"
+#include "koladata/internal/dtype.h"
 #include "koladata/internal/object_id.h"
+#include "koladata/internal/op_utils/equal.h"
 #include "koladata/internal/schema_attrs.h"
 
 namespace koladata::internal {
 namespace {
 
 constexpr absl::string_view kObjectSchemaAttr = "o";
+
+bool IsValidTrackedSchema(const DataItem& schema) {
+  return schema.holds_value<ObjectId>() || schema == schema::kObject;
+}
 
 }  // namespace
 
@@ -73,54 +77,20 @@ absl::Status SchemaTracker::SetSchemaCheckNoConflicts(const DataSliceImpl& ds,
     return absl::InvalidArgumentError(
         absl::StrFormat("expected ObjectId slice, got %v", ds.dtype()->name()));
   }
-  if (!schema.holds_value<ObjectId>()) {
+  if (!IsValidTrackedSchema(schema)) {
     return absl::InvalidArgumentError(
-        absl::StrFormat("expected ObjectId schema, got %v", schema));
+        absl::StrFormat("expected ObjectId or OBJECT schema, got %v", schema));
   }
-
-  if (is_object_schema) {
-    ASSIGN_OR_RETURN(auto _,
-                     databag_->InternalSetUnitAttrAndReturnMissingObjects(
-                         ds, kObjectSchemaAttr));
-  }
-
-  ASSIGN_OR_RETURN(auto existing_schemas,
-                   databag_->GetAttr(ds, schema::kSchemaAttr));
-  if (!existing_schemas.is_empty_and_unknown()) {
-    if (existing_schemas.dtype() != arolla::GetQType<ObjectId>()) {
-      return absl::InternalError(absl::StrFormat(
-          "expected ObjectId slice for existing schemas, got %v",
-          existing_schemas.dtype()->name()));
-    }
-    ObjectId schema_obj = schema.value<ObjectId>();
-    absl::Status status = absl::OkStatus();
-    RETURN_IF_ERROR(arolla::DenseArraysForEachPresent(
-        [&](int64_t /*id*/, ObjectId obj, ObjectId existing_schema) {
-          if (status.ok() && existing_schema != schema_obj) {
-            status = absl::InvalidArgumentError(absl::StrFormat(
-                "multiple schemas found for object %v: %v vs %v", obj,
-                existing_schema, schema_obj));
-          }
-        },
-        ds.values<ObjectId>(), existing_schemas.values<ObjectId>()));
-    RETURN_IF_ERROR(std::move(status));
-  }
-
-  DataSliceImpl values = DataSliceImpl::Create(ds.size(), schema);
-  if (IsFullAlloc(ds)) {
-    AllocationId alloc_id = ds.allocation_ids().ids()[0];
-    return databag_->SetAttrFullAlloc(alloc_id, schema::kSchemaAttr, values);
-  }
-  return databag_->SetAttr(ds, schema::kSchemaAttr, values);
+  return SetSchemaCheckNoConflictsImpl(
+      ds, DataSliceImpl::Create(ds.size(), schema), is_object_schema);
 }
 
 absl::Status SchemaTracker::SetSchemaCheckNoConflicts(
     const DataSliceImpl& ds, const DataSliceImpl& schemas,
     bool is_object_schema) {
   if (ds.size() != schemas.size()) {
-    return absl::InvalidArgumentError(
-        absl::StrFormat("ds and schemas size mismatch: %d vs %d",
-                        ds.size(), schemas.size()));
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "ds and schemas size mismatch: %d vs %d", ds.size(), schemas.size()));
   }
   if (ds.present_count() == 0) {
     return absl::OkStatus();
@@ -133,7 +103,12 @@ absl::Status SchemaTracker::SetSchemaCheckNoConflicts(
     return absl::InvalidArgumentError(absl::StrFormat(
         "expected ObjectId schemas slice, got %v", schemas.dtype()->name()));
   }
+  return SetSchemaCheckNoConflictsImpl(ds, schemas, is_object_schema);
+}
 
+absl::Status SchemaTracker::SetSchemaCheckNoConflictsImpl(
+    const DataSliceImpl& ds, const DataSliceImpl& schemas,
+    bool is_object_schema) {
   if (is_object_schema) {
     ASSIGN_OR_RETURN(auto _,
                      databag_->InternalSetUnitAttrAndReturnMissingObjects(
@@ -143,24 +118,16 @@ absl::Status SchemaTracker::SetSchemaCheckNoConflicts(
   ASSIGN_OR_RETURN(auto existing_schemas,
                    databag_->GetAttr(ds, schema::kSchemaAttr));
   if (!existing_schemas.is_empty_and_unknown()) {
-    if (existing_schemas.dtype() != arolla::GetQType<ObjectId>()) {
-      return absl::InternalError(absl::StrFormat(
-          "expected ObjectId slice for existing schemas, got %v",
-          existing_schemas.dtype()->name()));
+    ASSIGN_OR_RETURN(auto equal, EqualOp()(existing_schemas, schemas));
+    if (equal.present_count() != existing_schemas.present_count()) {
+      for (int64_t i = 0; i < ds.size(); ++i) {
+        if (existing_schemas.present(i) && !equal.present(i)) {
+          return absl::InvalidArgumentError(
+              absl::StrFormat("multiple schemas found for object %v: %v vs %v",
+                              ds[i], existing_schemas[i], schemas[i]));
+        }
+      }
     }
-    absl::Status status = absl::OkStatus();
-    RETURN_IF_ERROR(arolla::DenseArraysForEachPresent(
-        [&](int64_t /*id*/, ObjectId obj, ObjectId existing_schema,
-            ObjectId new_schema) {
-          if (status.ok() && existing_schema != new_schema) {
-            status = absl::InvalidArgumentError(absl::StrFormat(
-                "multiple schemas found for object %v: %v vs %v", obj,
-                existing_schema, new_schema));
-          }
-        },
-        ds.values<ObjectId>(), existing_schemas.values<ObjectId>(),
-        schemas.values<ObjectId>()));
-    RETURN_IF_ERROR(std::move(status));
   }
 
   if (IsFullAlloc(ds)) {
@@ -179,9 +146,9 @@ absl::Status SchemaTracker::SetSchemaCheckNoConflicts(const DataItem& item,
     return absl::InvalidArgumentError(
         absl::StrFormat("expected ObjectId, got %v", item));
   }
-  if (!schema.holds_value<ObjectId>()) {
+  if (!IsValidTrackedSchema(schema)) {
     return absl::InvalidArgumentError(
-        absl::StrFormat("expected ObjectId schema, got %v", schema));
+        absl::StrFormat("expected ObjectId or OBJECT schema, got %v", schema));
   }
 
   ASSIGN_OR_RETURN(auto existing, databag_->GetAttr(item, schema::kSchemaAttr));

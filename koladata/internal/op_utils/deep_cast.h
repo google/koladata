@@ -32,14 +32,24 @@ namespace koladata::internal {
 // to `target_schema` in `target_schema_databag`, populating `new_databag` with
 // the cast data and schemas in a single vectorized BFS pass.
 //
-// Supports uniform struct slices (entities, lists, and dicts) and `OBJECT`
-// slices (both uniform and heterogeneous) cast to a non-implicit,
-// non-`NoFollow` struct `target_schema`, extracting the target schema graph
-// from `target_schema_databag` and passthrough `SCHEMA` values from `databag`.
+// Supports:
+// - Struct `target_schema` (non-implicit, non-`NoFollow` ObjectId; requires
+//   non-null `target_schema_databag`): casts reachable objects according to
+//   `target_schema`, applies recursive OBJECT conversion at any nested
+//   `schema::kObject` targets, extracts the target schema graph from
+//   `target_schema_databag`, and extracts passthrough `SCHEMA` values from
+//   `databag`.
+// - `schema::kObject` `target_schema` (`target_schema_databag` may be null):
+//   recursively converts reachable entities to objects with implicit schemas
+//   whose attribute schemas are `OBJECT`, lists to `LIST[OBJECT]`, and dicts to
+//   `DICT[OBJECT, OBJECT]`. Primitives and `DType` schemas pass through, while
+//   `ITEMID` schemas and struct `SCHEMA` values are rejected. Empty/all-missing
+//   struct slices cast to `OBJECT` skip nested schema-only `NoFollow`
+//   validation.
 //
-// `NoFollow` schemas (in source or target) and `OBJECT` targets are rejected.
-// ObjectIds are preserved except dicts cast to entities, which receive
-// deterministic entity UUIDs derived from each dict ObjectId.
+// `NoFollow` schemas (in source or target) are rejected. ObjectIds are
+// preserved except dicts cast to entities, which receive deterministic entity
+// UUIDs derived from each dict ObjectId.
 class DeepCastOp {
  public:
   // Checks whether `from_schema` is statically allowed to be cast to
@@ -47,9 +57,10 @@ class DeepCastOp {
   using AreSchemasCompatible =
       absl::FunctionRef<bool(const DataItem&, const DataItem&)>;
 
-  // Casts a data slice from `src_schema` to `target_schema` for non-struct
-  // targets (struct targets are validated directly by `DeepCastOp` and do not
-  // invoke this callback). Defaults to `schema::CastDataTo`.
+  // Casts a data slice from `src_schema` to `target_schema` for non-struct,
+  // non-`OBJECT` targets (struct and `OBJECT` targets are validated directly by
+  // `DeepCastOp` and do not invoke this callback). Defaults to
+  // `schema::CastDataTo`.
   using CastingCallback = absl::FunctionRef<absl::StatusOr<DataSliceImpl>(
       const DataSliceImpl&, const DataItem&, const DataItem&)>;
 

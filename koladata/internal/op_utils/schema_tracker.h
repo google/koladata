@@ -33,23 +33,25 @@ class SchemaTracker {
  public:
   SchemaTracker() : databag_(DataBagImpl::CreateEmptyDatabag()) {}
 
-  // Sets schema for ObjectIds in `ds`. Verifies that no object in `ds` has a
-  // conflicting schema (returns InvalidArgumentError on conflict). If
-  // `is_object_schema` is true, also marks the objects in `ds` as having been
-  // reached with `schema::kObject`.
+  // Sets schema (`ObjectId` or `schema::kObject`) for ObjectIds in `ds`.
+  // Verifies that no object in `ds` has a conflicting schema (returns
+  // InvalidArgumentError on conflict). If `is_object_schema` is true, also
+  // marks the objects in `ds` as having been reached with `schema::kObject`.
   absl::Status SetSchemaCheckNoConflicts(const DataSliceImpl& ds,
                                          const DataItem& schema,
                                          bool is_object_schema = false);
 
-  // Sets per-object schemas `schemas` for ObjectIds in `ds`. Verifies that no
-  // object in `ds` conflicts with a previously recorded schema (inner-slice
+  // Sets per-object ObjectId schemas `schemas` for ObjectIds in `ds`.
+  // `schemas` must be present for every present element of `ds`. Verifies that
+  // no object in `ds` conflicts with a previously recorded schema (inner-slice
   // conflicts for duplicate ObjectIds within `ds` are not checked).
   absl::Status SetSchemaCheckNoConflicts(const DataSliceImpl& ds,
                                          const DataSliceImpl& schemas,
                                          bool is_object_schema = false);
 
-  // Sets schema for ObjectId in `item`. Verifies that `item` does not have a
-  // conflicting schema (returns InvalidArgumentError on conflict).
+  // Sets schema (`ObjectId` or `schema::kObject`) for ObjectId in `item`.
+  // Verifies that `item` does not have a conflicting schema (returns
+  // InvalidArgumentError on conflict).
   absl::Status SetSchemaCheckNoConflicts(const DataItem& item,
                                          const DataItem& schema);
 
@@ -64,6 +66,9 @@ class SchemaTracker {
 
  private:
   static bool IsFullAlloc(const DataSliceImpl& objects);
+  absl::Status SetSchemaCheckNoConflictsImpl(const DataSliceImpl& ds,
+                                             const DataSliceImpl& schemas,
+                                             bool is_object_schema);
 
   DataBagImplPtr databag_;
 };

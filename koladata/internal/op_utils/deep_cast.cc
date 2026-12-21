@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/base/no_destructor.h"
 #include "absl/base/nullability.h"
 #include "absl/base/optimization.h"
 #include "absl/container/flat_hash_set.h"
@@ -49,9 +50,11 @@
 #include "koladata/internal/op_utils/deep_cast_helper.h"
 #include "koladata/internal/op_utils/extract.h"
 #include "koladata/internal/op_utils/has.h"
+#include "koladata/internal/op_utils/in_degree_tracker.h"
 #include "koladata/internal/op_utils/presence_and.h"
 #include "koladata/internal/op_utils/schema_tracker.h"
 #include "koladata/internal/op_utils/vectorized_traverser_utils.h"
+#include "koladata/internal/schema_attrs.h"
 #include "koladata/internal/uuid_object.h"
 
 namespace koladata::internal {
@@ -83,8 +86,15 @@ absl::Status RejectSchemaObjects(const DataSliceImpl& objects,
   absl::Status status = absl::OkStatus();
   objects.values<ObjectId>().ForEachPresent([&](int64_t /*idx*/, ObjectId id) {
     if (status.ok() && id.IsSchema()) {
-      status = absl::InvalidArgumentError(absl::StrFormat(
-          "cannot cast schema value %v to %v", id, target_schema));
+      if (target_schema == schema::kObject) {
+        status = absl::InvalidArgumentError(absl::StrFormat(
+            "cannot convert schema value %v to OBJECT; only DType schemas can "
+            "be converted to OBJECT",
+            id));
+      } else {
+        status = absl::InvalidArgumentError(absl::StrFormat(
+            "cannot cast schema value %v to %v", id, target_schema));
+      }
     }
   });
   return status;
@@ -147,10 +157,17 @@ class DeepCastProcessor {
  private:
   struct QueuedSlice {
     DataSliceImpl src_slice;  // dense unique ObjectIds (or empty)
-    DataItem src_schema;      // non-NoFollow struct ObjectId or kObject
+    DataItem src_schema;      // non-NoFollow struct ObjectId or schema::kObject
     DataSliceImpl src_object_schemas;  // set when src_schema == kObject
-    DataItem target_schema;            // non-NoFollow struct ObjectId
+    DataItem target_schema;  // non-NoFollow struct ObjectId or schema::kObject
     bool is_dict_as_entity = false;
+  };
+
+  struct SliceWriteState {
+    QueuedSlice queued_slice;
+    bool embedded_container_schema = false;
+    DataSliceImpl entity_implicit_schemas;
+    DataSliceImpl dict_target_objs;
   };
 
   DataSliceImpl CompactObjectIds(const DataSliceImpl& objects) {
@@ -184,6 +201,8 @@ class DeepCastProcessor {
 
   absl::Status CheckSchemasCompatible(const DataItem& src_schema,
                                       const DataItem& target_schema) const {
+    DCHECK(src_schema.is_schema());
+    DCHECK(target_schema.is_schema());
     if (IsNoFollowSchema(src_schema)) {
       return absl::InvalidArgumentError(absl::StrFormat(
           "NoFollow schema %v is not supported in deep casting", src_schema));
@@ -193,10 +212,6 @@ class DeepCastProcessor {
           absl::StrFormat("NoFollow schema %v is not supported in deep casting",
                           target_schema));
     }
-    if (target_schema == schema::kObject) {
-      return absl::InvalidArgumentError(
-          "casting to OBJECT schema is not supported");
-    }
     // Struct targets only accept struct, OBJECT, or NONE (for empty/missing)
     // sources, regardless of `are_schemas_compatible_` (e.g. ITEMID -> struct
     // is invalid).
@@ -204,6 +219,11 @@ class DeepCastProcessor {
         src_schema != schema::kObject && src_schema != schema::kNone) {
       return absl::InvalidArgumentError(absl::StrFormat(
           "cannot cast schema %v to %v", src_schema, target_schema));
+    }
+    if (target_schema == schema::kObject && src_schema == schema::kItemId) {
+      return absl::InvalidArgumentError(
+          "cannot cast schema ITEMID to OBJECT; ITEMID values do not have a "
+          "schema");
     }
     if (!are_schemas_compatible_(src_schema, target_schema)) {
       return absl::InvalidArgumentError(absl::StrFormat(
@@ -214,7 +234,9 @@ class DeepCastProcessor {
 
   // Enqueues an empty `QueuedSlice` once per `(src_schema, target_schema)` pair
   // for schema-only (no-data) validation of nested attributes/items/entries
-  // when a slice is empty or all-missing.
+  // when a slice is empty or all-missing. Skipped for `schema::kObject` targets
+  // because OBJECT has no target schema graph and schemas are embedded only on
+  // present object instances.
   absl::Status EnqueueSchemaPairIfUnseen(const DataItem& src_schema,
                                          const DataItem& target_schema) {
     if (src_schema.is_struct_schema() && target_schema.is_struct_schema() &&
@@ -236,10 +258,50 @@ class DeepCastProcessor {
     return EnqueueSchemaPairIfUnseen(src_schema, target_schema);
   }
 
+  absl::StatusOr<DataSliceImpl> CastToObject(const DataSliceImpl& values,
+                                             const DataItem& src_schema) {
+    DCHECK_GT(values.present_count(), 0);
+    DCHECK_NE(src_schema, schema::kItemId);
+    if (src_schema.is_primitive_schema()) {
+      RETURN_IF_ERROR(ValidatePrimitiveTypes(values, src_schema));
+      return values;
+    }
+    if (src_schema == schema::kSchema) {
+      if (values.dtype() != arolla::GetQType<schema::DType>()) {
+        return absl::InvalidArgumentError(absl::StrFormat(
+            "cannot convert schema values %v to OBJECT; only DType schemas can "
+            "be converted to OBJECT",
+            values));
+      }
+      return values;
+    }
+    if (src_schema.is_struct_schema()) {
+      if (values.dtype() != arolla::GetQType<ObjectId>()) {
+        return absl::InvalidArgumentError(
+            absl::StrFormat("cannot convert values %v with schema %v to OBJECT",
+                            values, src_schema));
+      }
+      RETURN_IF_ERROR(RejectSchemaObjects(values, DataItem(schema::kObject)));
+      RETURN_IF_ERROR(EnqueueEntities(CompactObjectIds(values), src_schema,
+                                      DataItem(schema::kObject)));
+      return values;
+    }
+    DCHECK_EQ(src_schema, schema::kObject);
+    DataSliceImpl src_objs = InDegreeTracker::FilterToObjects(values);
+    if (src_objs.present_count() > 0) {
+      RETURN_IF_ERROR(RejectSchemaObjects(src_objs, DataItem(schema::kObject)));
+      RETURN_IF_ERROR(EnqueueAndRemapObjects(src_objs, src_schema,
+                                             DataItem(schema::kObject))
+                          .status());
+    }
+    return values;
+  }
+
   absl::StatusOr<DataSliceImpl> CastLeafValues(const DataSliceImpl& values,
                                                const DataItem& src_schema,
                                                const DataItem& target_schema) {
     DCHECK(!target_schema.is_struct_schema());
+    DCHECK_NE(target_schema, schema::kObject);
     DCHECK_GT(values.present_count(), 0);
     if (src_schema.is_primitive_schema()) {
       RETURN_IF_ERROR(ValidatePrimitiveTypes(values, src_schema));
@@ -261,10 +323,13 @@ class DeepCastProcessor {
 
   // Validates schema compatibility, casts/remaps `values`, and enqueues struct
   // or `OBJECT` values for BFS traversal:
+  // - For `OBJECT` `target_schema`: validates values and enqueues any present
+  //   `ObjectId`s via `CastToObject`, returning `values` unchanged.
   // - For struct `target_schema`: validates `ObjectId`s, enqueues objects (or
   //   schema-only validation if empty), and remaps dicts-as-entities to UUIDs.
-  // - For non-struct `target_schema` (primitives, `ITEMID`, `SCHEMA`):
-  //   validates primitive source data and casts via `CastLeafValues`.
+  // - For non-struct, non-`OBJECT` `target_schema` (primitives, `ITEMID`,
+  //   `SCHEMA`): validates primitive source data and casts via
+  //   `CastLeafValues`.
   absl::StatusOr<DataSliceImpl> CastAndEnqueue(const DataSliceImpl& values,
                                                const DataItem& src_schema,
                                                const DataItem& target_schema) {
@@ -278,6 +343,9 @@ class DeepCastProcessor {
     if (src_schema == schema::kNone) {
       return absl::InvalidArgumentError(absl::StrFormat(
           "expected missing values for NONE schema, got %v", values));
+    }
+    if (target_schema == schema::kObject) {
+      return CastToObject(values, src_schema);
     }
     if (target_schema.is_struct_schema()) {
       if (values.dtype() != arolla::GetQType<ObjectId>()) {
@@ -306,6 +374,27 @@ class DeepCastProcessor {
     return new_databag_.SetAttr(masked_objs, attr_name, values);
   }
 
+  absl::Status EmbedListObjectSchema(const DataSliceImpl& lists) {
+    if (!list_of_object_schema_.has_value()) {
+      ASSIGN_OR_RETURN(list_of_object_schema_, new_databag_.CreateListSchema(
+                                                   DataItem(schema::kObject)));
+    }
+    return new_databag_.SetAttr(
+        lists, schema::kSchemaAttr,
+        DataSliceImpl::Create(lists.size(), list_of_object_schema_));
+  }
+
+  absl::Status EmbedDictObjectSchema(const DataSliceImpl& dicts) {
+    if (!dict_of_object_schema_.has_value()) {
+      ASSIGN_OR_RETURN(dict_of_object_schema_, new_databag_.CreateDictSchema(
+                                                   DataItem(schema::kObject),
+                                                   DataItem(schema::kObject)));
+    }
+    return new_databag_.SetAttr(
+        dicts, schema::kSchemaAttr,
+        DataSliceImpl::Create(dicts.size(), dict_of_object_schema_));
+  }
+
   template <typename SrcSchemasT>
   absl::StatusOr<DataSliceImpl> DeduplicateAndTrack(
       const DataSliceImpl& src_objs, const SrcSchemasT& src_schemas,
@@ -331,7 +420,8 @@ class DeepCastProcessor {
                                bool is_dict_as_entity = false) {
     DCHECK(src_schema.is_struct_schema());
     DCHECK(!src_schema.value<ObjectId>().IsNoFollowSchema());
-    DCHECK(target_schema.is_struct_schema());
+    DCHECK(target_schema.is_struct_schema() ||
+           target_schema == schema::kObject);
     DCHECK_GT(src_objs.present_count(), 0);
     ASSIGN_OR_RETURN(
         DataSliceImpl new_src,
@@ -346,8 +436,10 @@ class DeepCastProcessor {
     // Mark this schema pair as validated for future empty slices; we still
     // enqueue `new_src` because it contains unvisited objects whose data must
     // be cast.
-    checked_schema_pairs_.emplace(src_schema.value<ObjectId>(),
-                                  target_schema.value<ObjectId>());
+    if (target_schema.is_struct_schema()) {
+      checked_schema_pairs_.emplace(src_schema.value<ObjectId>(),
+                                    target_schema.value<ObjectId>());
+    }
     queue_.push_back(QueuedSlice{.src_slice = std::move(new_src),
                                  .src_schema = src_schema,
                                  .target_schema = target_schema,
@@ -405,7 +497,6 @@ class DeepCastProcessor {
       }
       return EnqueueEntities(objs, schema, target_schema, is_dict_as_entity);
     };
-
     if (src_schema.is_struct_schema()) {
       RETURN_IF_ERROR(enqueue_uniform(dense_src, src_schema));
     } else {
@@ -451,12 +542,27 @@ class DeepCastProcessor {
     return DataSliceImpl::Create(std::move(merged));
   }
 
+  absl::Status EnsureEntityImplicitSchemas(SliceWriteState& state) {
+    if (state.entity_implicit_schemas.is_empty_and_unknown()) {
+      ASSIGN_OR_RETURN(
+          state.entity_implicit_schemas,
+          CreateUuidWithMainObject<ObjectId::kUuidImplicitSchemaFlag>(
+              state.queued_slice.src_slice, schema::kImplicitSchemaSeed));
+    }
+    return absl::OkStatus();
+  }
+
   absl::Status HandleChildTransition(
-      const DeepCastHelper::ChildTransition& transition,
-      const DataSliceImpl* absl_nullable target_objs_override = nullptr) {
+      SliceWriteState& state,
+      const DeepCastHelper::ChildTransition& transition) {
     if (const auto* t =
             std::get_if<DeepCastHelper::ListTransition>(&transition)) {
-      DCHECK(target_objs_override == nullptr);
+      DCHECK(!state.queued_slice.is_dict_as_entity);
+      if (state.queued_slice.target_schema == schema::kObject) {
+        DCHECK_GT(state.queued_slice.src_slice.size(), 0);
+        RETURN_IF_ERROR(EmbedListObjectSchema(state.queued_slice.src_slice));
+        state.embedded_container_schema = true;
+      }
       if (!t->edge.has_value()) {
         return CheckAndEnqueueSchemaPair(t->src_item_schema,
                                          t->target_item_schema);
@@ -468,7 +574,12 @@ class DeepCastProcessor {
     }
     if (const auto* t =
             std::get_if<DeepCastHelper::DictTransition>(&transition)) {
-      DCHECK(target_objs_override == nullptr);
+      DCHECK(!state.queued_slice.is_dict_as_entity);
+      if (state.queued_slice.target_schema == schema::kObject) {
+        DCHECK_GT(state.queued_slice.src_slice.size(), 0);
+        RETURN_IF_ERROR(EmbedDictObjectSchema(state.queued_slice.src_slice));
+        state.embedded_container_schema = true;
+      }
       if (t->expanded_dicts.size() == 0) {
         RETURN_IF_ERROR(CheckAndEnqueueSchemaPair(t->src_keys_schema,
                                                   t->target_keys_schema));
@@ -488,12 +599,35 @@ class DeepCastProcessor {
     if (t.objects.size() == 0) {
       return CheckAndEnqueueSchemaPair(t.src_attr_schema, t.target_attr_schema);
     }
+    if (state.queued_slice.target_schema == schema::kObject) {
+      DCHECK(!state.queued_slice.is_dict_as_entity);
+      // `src_slice` has dense unique ObjectIds; an equal-size subset matches it
+      // in order.
+      DataSliceImpl attr_implicit_schemas;
+      if (t.objects.size() == state.queued_slice.src_slice.size()) {
+        RETURN_IF_ERROR(EnsureEntityImplicitSchemas(state));
+        attr_implicit_schemas = state.entity_implicit_schemas;
+      } else {
+        ASSIGN_OR_RETURN(
+            attr_implicit_schemas,
+            CreateUuidWithMainObject<ObjectId::kUuidImplicitSchemaFlag>(
+                t.objects, schema::kImplicitSchemaSeed));
+      }
+      RETURN_IF_ERROR(new_databag_.SetSchemaAttr(
+          attr_implicit_schemas, t.attr_name, DataItem(schema::kObject)));
+    }
     ASSIGN_OR_RETURN(
         DataSliceImpl casted,
         CastAndEnqueue(t.values, t.src_attr_schema, t.target_attr_schema));
-    if (target_objs_override != nullptr) {
-      DCHECK_EQ(target_objs_override->size(), t.objects.size());
-      return SetAttrSkipMissing(*target_objs_override, t.attr_name, casted);
+    if (state.queued_slice.is_dict_as_entity) {
+      if (state.dict_target_objs.size() == 0) {
+        DCHECK_GT(state.queued_slice.src_slice.size(), 0);
+        ASSIGN_OR_RETURN(state.dict_target_objs,
+                         CreateUuidWithMainObject(state.queued_slice.src_slice,
+                                                  kDictAsEntitySeed));
+      }
+      DCHECK_EQ(state.dict_target_objs.size(), t.objects.size());
+      return SetAttrSkipMissing(state.dict_target_objs, t.attr_name, casted);
     }
     return SetAttrSkipMissing(t.objects, t.attr_name, casted);
   }
@@ -501,40 +635,42 @@ class DeepCastProcessor {
   absl::Status ProcessQueue() {
     while (!queue_.empty()) {
       RETURN_IF_ERROR(arolla::CheckCancellation());
-      QueuedSlice q = std::move(queue_.front());
+      SliceWriteState state{.queued_slice = std::move(queue_.front())};
       queue_.pop_front();
-      if (q.src_schema == schema::kObject) {
-        DCHECK(!q.is_dict_as_entity);
+      auto on_transition = [&](const DeepCastHelper::ChildTransition& t) {
+        return HandleChildTransition(state, t);
+      };
+      if (state.queued_slice.src_schema == schema::kObject) {
+        DCHECK(!state.queued_slice.is_dict_as_entity);
         RETURN_IF_ERROR(helper_.ForEachChildOfObjects(
-            q.src_slice, q.src_object_schemas, q.target_schema,
-            [&](const DeepCastHelper::ChildTransition& transition) {
-              return HandleChildTransition(transition);
-            }));
-        continue;
+            state.queued_slice.src_slice, state.queued_slice.src_object_schemas,
+            state.queued_slice.target_schema, on_transition));
+      } else {
+        RETURN_IF_ERROR(helper_.ForEachChildOfEntities(
+            state.queued_slice.src_slice, state.queued_slice.src_schema,
+            state.queued_slice.target_schema, on_transition));
       }
-      DataSliceImpl dict_target_objs;
-      RETURN_IF_ERROR(helper_.ForEachChildOfEntities(
-          q.src_slice, q.src_schema, q.target_schema,
-          [&](const DeepCastHelper::ChildTransition& transition)
-              -> absl::Status {
-            if (q.is_dict_as_entity && dict_target_objs.size() == 0) {
-              DCHECK_GT(q.src_slice.size(), 0);
-              ASSIGN_OR_RETURN(
-                  dict_target_objs,
-                  CreateUuidWithMainObject(q.src_slice, kDictAsEntitySeed));
-            }
-            return HandleChildTransition(
-                transition, q.is_dict_as_entity ? &dict_target_objs : nullptr);
-          }));
+      // Embed implicit schemas on entities (including zero-attribute entities)
+      // once traversal has validated the entity schema.
+      if (state.queued_slice.target_schema == schema::kObject &&
+          !state.embedded_container_schema) {
+        DCHECK_GT(state.queued_slice.src_slice.size(), 0);
+        RETURN_IF_ERROR(EnsureEntityImplicitSchemas(state));
+        RETURN_IF_ERROR(new_databag_.SetAttr(state.queued_slice.src_slice,
+                                             schema::kSchemaAttr,
+                                             state.entity_implicit_schemas));
+      }
     }
     return absl::OkStatus();
   }
 
   absl::Status ExtractTargetAndPassthroughSchemas(
       const DataItem& root_target_schema) {
-    RETURN_IF_ERROR(ExtractAndMergeSchemas(root_target_schema,
-                                           target_schema_db_, target_schema_fb_,
-                                           new_databag_));
+    if (root_target_schema.is_struct_schema()) {
+      RETURN_IF_ERROR(ExtractAndMergeSchemas(root_target_schema,
+                                             target_schema_db_,
+                                             target_schema_fb_, new_databag_));
+    }
     if (!passthrough_schemas_.empty()) {
       DataSliceImpl passthrough_slice =
           DataSliceImpl::Create(arolla::CreateFullDenseArray<ObjectId>(
@@ -561,6 +697,8 @@ class DeepCastProcessor {
 
   std::deque<QueuedSlice> queue_;
   absl::flat_hash_set<std::pair<ObjectId, ObjectId>> checked_schema_pairs_;
+  DataItem list_of_object_schema_;
+  DataItem dict_of_object_schema_;
   std::vector<ObjectId> passthrough_schemas_;
 };
 
@@ -576,9 +714,9 @@ absl::StatusOr<DataSliceImpl> DeepCastOp::operator()(
     return absl::InvalidArgumentError(
         absl::StrFormat("expected a source schema, got %v", schema));
   }
-  if (!target_schema.is_struct_schema()) {
+  if (!target_schema.is_struct_schema() && target_schema != schema::kObject) {
     return absl::InvalidArgumentError(absl::StrFormat(
-        "expected a struct target schema, got %v", target_schema));
+        "expected a struct or OBJECT target schema, got %v", target_schema));
   }
   if (target_schema.is_implicit_schema()) {
     return absl::InvalidArgumentError(
@@ -590,12 +728,16 @@ absl::StatusOr<DataSliceImpl> DeepCastOp::operator()(
     return absl::InvalidArgumentError(absl::StrFormat(
         "NoFollow schema %v is not supported in deep casting", target_schema));
   }
-  if (target_schema_databag == nullptr) {
+  if (target_schema.is_struct_schema() && target_schema_databag == nullptr) {
     return absl::InvalidArgumentError(absl::StrFormat(
         "target schema %v requires a non-null DataBag", target_schema));
   }
+  static const absl::NoDestructor<DataBagImplPtr> kEmptyDb(
+      DataBagImpl::CreateEmptyDatabag());
+  const DataBagImpl& target_schema_db =
+      target_schema_databag != nullptr ? *target_schema_databag : **kEmptyDb;
   DeepCastProcessor processor(*new_databag_, databag, fallbacks,
-                              *target_schema_databag, target_schema_fallbacks,
+                              target_schema_db, target_schema_fallbacks,
                               params_, are_schemas_compatible_, cast_data_cb_);
   return processor.Run(ds, schema, target_schema);
 }
