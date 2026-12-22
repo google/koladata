@@ -1578,8 +1578,8 @@ TEST(Casting, EntityErrors) {
                internal::DataItem(entity_schema_2)),
       StatusIs(absl::StatusCode::kInvalidArgument,
                HasSubstr(absl::StrFormat(
-                   "(deep) casting from entity schema %v to entity schema %v "
-                   "without DataBag is currently not supported",
+                   "(deep) casting from %v to %v without DataBag is currently "
+                   "not supported",
                    internal::DataItem(entity_schema),
                    internal::DataItem(entity_schema_2)))));
   // OBJECT -> Entity errors.
@@ -1588,8 +1588,7 @@ TEST(Casting, EntityErrors) {
                                       internal::DataItem(schema::kObject)),
                        internal::DataItem(entity_schema)),
               StatusIs(absl::StatusCode::kInvalidArgument,
-                       ContainsRegex("must have a DataBag.*when validating "
-                                     "equivalence of existing __schema__")));
+                       HasSubstr("without DataBag")));
   // Missing __schema__.
   EXPECT_THAT(
       ToEntity(test::DataItem(internal::AllocateSingleObject(),
@@ -1597,28 +1596,25 @@ TEST(Casting, EntityErrors) {
                               DataBag::EmptyMutable()),
                internal::DataItem(entity_schema)),
       StatusIs(absl::StatusCode::kInvalidArgument,
-               ContainsRegex("object.*is missing __schema__ attribute.*when "
-                             "validating equivalence of existing __schema__")));
-  // No common schema.
+               ContainsRegex("object.*is missing __schema__ attribute")));
+  // Mixed primitive and entity.
   EXPECT_THAT(
       ToEntity(test::MixedDataSlice<int, internal::ObjectId>(
                    {1, std::nullopt}, {std::nullopt, obj}, schema::kObject, db),
                internal::DataItem(entity_schema)),
-      StatusIs(absl::StatusCode::kInvalidArgument,
-               HasSubstr("cannot find a common schema")));
-  // Not implicitly castable.
-  EXPECT_THAT(
-      ToEntity(
-          test::MixedDataSlice<int, float>(
-              {1, std::nullopt}, {std::nullopt, 2.0f}, schema::kObject, db),
-          internal::DataItem(entity_schema)),
-      StatusIs(absl::StatusCode::kInvalidArgument,
-               HasSubstr(absl::StrFormat(
-                   "DataSlice with an Entity schema must hold Entities or "
-                   "Objects.; when (deep) casting slice DataSlice([1, 2.0], "
-                   "schema: OBJECT, shape: JaggedShape(2)) to "
-                   "entity schema ENTITY() with id %v",
-                   internal::DataItem(entity_schema)))));
+      StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          HasSubstr(absl::StrFormat("cannot cast values [1, %v] to schema %v",
+                                    obj, internal::DataItem(entity_schema)))));
+  // Primitive values in OBJECT slice.
+  EXPECT_THAT(ToEntity(test::MixedDataSlice<int, float>({1, std::nullopt},
+                                                        {std::nullopt, 2.0f},
+                                                        schema::kObject, db),
+                       internal::DataItem(entity_schema)),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr(absl::StrFormat(
+                           "cannot cast values [1, 2.0] to schema %v",
+                           internal::DataItem(entity_schema)))));
 }
 
 TEST_P(CastingToObjectTest, Casting) {

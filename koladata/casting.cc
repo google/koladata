@@ -14,7 +14,6 @@
 //
 #include "koladata/casting.h"
 
-#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -34,33 +33,22 @@
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
-#include "absl/types/span.h"
-#include "arolla/dense_array/dense_array.h"
-#include "arolla/qtype/qtype_traits.h"
-#include "arolla/util/text.h"
-#include "arolla/util/unit.h"
+#include "koladata/adoption_utils.h"
 #include "koladata/data_bag.h"
 #include "koladata/data_slice.h"
 #include "koladata/data_slice_repr.h"
 #include "koladata/deep_diff_utils.h"
 #include "koladata/error_repr_utils.h"
-#include "koladata/extract_utils.h"
 #include "koladata/internal/casting.h"
 #include "koladata/internal/data_bag.h"
 #include "koladata/internal/data_item.h"
 #include "koladata/internal/data_slice.h"
 #include "koladata/internal/dtype.h"
 #include "koladata/internal/object_id.h"
-#include "koladata/internal/op_utils/base62.h"
 #include "koladata/internal/op_utils/deep_cast.h"
 #include "koladata/internal/op_utils/deep_diff.h"
 #include "koladata/internal/op_utils/deep_schema_compatible.h"
-#include "koladata/internal/op_utils/extract.h"
-#include "koladata/internal/op_utils/presence_and.h"
-#include "koladata/internal/op_utils/presence_or.h"
-#include "koladata/internal/schema_attrs.h"
 #include "koladata/internal/schema_utils.h"
-#include "koladata/internal/uuid_object.h"
 #include "koladata/schema_utils.h"
 
 namespace koladata {
@@ -179,147 +167,6 @@ absl::StatusOr<DataSlice> CastTo(const DataSlice& slice,
 
 constexpr absl::string_view kOldName = "old_schema";
 constexpr absl::string_view kNewName = "new_schema";
-
-// A casting callback for `ExtractWithSchema` that casts the data with
-// `schema::CastDataTo` and then replaces dicts cast to an entity schema with
-// entities. The entity attributes are looked up as keys in the dicts from `db`
-// (with `fallbacks`) and written into `entities_db`.
-//
-// The entity ids are uuids derived from the dicts, the schema and a per-caster
-// salt, so that the same dict cast to the same schema results in the same
-// entity within a single cast. The salt is random (generated from a newly
-// allocated ObjectId), which guarantees that the created entities do not
-// collide with any items in `db` and `fallbacks`, including the entities
-// created by other casts of the same dicts (which may be present there with
-// outdated values). So `entities_db` never overlaps with the source DataBags.
-class CastDataWithDictsAsEntities {
- public:
-  CastDataWithDictsAsEntities(const internal::DataBagImpl& db,
-                              internal::DataBagImpl::FallbackSpan fallbacks,
-                              internal::DataBagImpl& entities_db)
-      : db_(db),
-        fallbacks_(fallbacks),
-        entities_db_(entities_db),
-        seed_prefix_(absl::StrCat(
-            "__dict_as_entity__",
-            internal::Base62Repr(
-                internal::AllocateSingleObject().ToRawInt128()))) {}
-
-  CastDataWithDictsAsEntities(const CastDataWithDictsAsEntities&) = delete;
-  CastDataWithDictsAsEntities& operator=(const CastDataWithDictsAsEntities&) =
-      delete;
-
-  absl::StatusOr<internal::DataSliceImpl> operator()(
-      const internal::DataSliceImpl& data,
-      const internal::DataItem& schema) const {
-    ASSIGN_OR_RETURN(internal::DataSliceImpl ds,
-                     schema::CastDataTo(data, schema));
-    if (!schema.is_struct_schema() ||
-        schema.value<internal::ObjectId>().IsNoFollowSchema() ||
-        ds.dtype() != arolla::GetQType<internal::ObjectId>()) {
-      return ds;
-    }
-    arolla::DenseArrayBuilder<arolla::Unit> dict_mask_bldr(ds.size());
-    bool has_dict = false;
-    bool all_dicts = true;
-    ds.values<internal::ObjectId>().ForEachPresent(
-        [&](int64_t idx, internal::ObjectId id) {
-          if (id.IsDict()) {
-            dict_mask_bldr.Set(idx, arolla::kUnit);
-            has_dict = true;
-          } else {
-            all_dicts = false;
-          }
-        });
-    if (!has_dict) {
-      return ds;
-    }
-    ASSIGN_OR_RETURN(auto schema_attrs,
-                     db_.GetSchemaAttrsAsVector(schema, fallbacks_,
-                                                /*filter_removed=*/true));
-    std::vector<internal::DataItem> attr_names;
-    for (internal::DataItem& attr_name : schema_attrs) {
-      absl::string_view attr = attr_name.value<arolla::Text>().view();
-      if (schema::IsContainerSchemaAttr(attr)) {
-        return ds;  // Not an entity schema.
-      }
-      if (!schema::IsSchemaAnnotationAttr(attr)) {
-        attr_names.push_back(std::move(attr_name));
-      }
-    }
-    internal::DataSliceImpl dicts = ds;
-    if (!all_dicts) {
-      ASSIGN_OR_RETURN(dicts, internal::PresenceAndOp()(
-                                  ds, internal::DataSliceImpl::Create(
-                                          std::move(dict_mask_bldr).Build())));
-    }
-    ASSIGN_OR_RETURN(
-        auto entities,
-        internal::CreateUuidWithMainObject<internal::ObjectId::kUuidFlag>(
-            dicts, absl::StrCat(seed_prefix_,
-                                internal::Base62Repr(
-                                    schema.value<internal::ObjectId>()
-                                        .ToRawInt128()))));
-    for (const auto& attr_name : attr_names) {
-      ASSIGN_OR_RETURN(
-          auto values,
-          db_.GetFromDict(
-              dicts, internal::DataSliceImpl::Create(dicts.size(), attr_name),
-              fallbacks_));
-      RETURN_IF_ERROR(entities_db_.SetAttr(
-          entities, attr_name.value<arolla::Text>().view(), values));
-    }
-    if (all_dicts) {
-      return entities;
-    }
-    return internal::PresenceOrOp</*disjoint=*/false>()(entities, ds);
-  }
-
- private:
-  const internal::DataBagImpl& db_;
-  internal::DataBagImpl::FallbackSpan fallbacks_;
-  internal::DataBagImpl& entities_db_;
-  std::string seed_prefix_;
-};
-
-// Extracts `x` with `schema` (an entity schema) using
-// `CastDataWithDictsAsEntities` as the casting callback. Similar to
-// `extract_utils_internal::ExtractWithSchema`, but additionally uses the
-// DataBag with the attributes of the created entities as a fallback, so that
-// they are extracted as well.
-absl::StatusOr<DataSlice> ExtractWithDictsAsEntities(
-    const DataSlice& x, const internal::DataItem& schema) {
-  const DataBagPtr& db = x.GetBag();
-  DCHECK(db != nullptr);
-  FlattenFallbackFinder fb_finder(*db);
-  auto fb_span = fb_finder.GetFlattenFallbacks();
-  internal::DataBagImplPtr entities_db =
-      internal::DataBagImpl::CreateEmptyDatabag();
-  CastDataWithDictsAsEntities caster(db->GetImpl(), fb_span, *entities_db);
-  // `ExtractOp` applies the casting callback only to the nested values, so the
-  // root has to be cast here.
-  ASSIGN_OR_RETURN(internal::DataSliceImpl casted_impl,
-                   caster(x.Flatten().slice(), schema));
-  std::vector<const internal::DataBagImpl*> fallbacks;
-  fallbacks.reserve(fb_span.size() + 1);
-  fallbacks.assign(fb_span.begin(), fb_span.end());
-  // Note that `entities_db` is modified by `caster` while being used as a
-  // fallback. This is safe because it is local to this function, and the
-  // caster sets all the attributes of an entity before returning it, i.e.
-  // before the extraction visits it. The position of `entities_db` among the
-  // fallbacks does not matter, because the caster uses random uuids for the
-  // created entities, so they never collide with the items in `db`.
-  fallbacks.push_back(entities_db.get());
-  auto result_db = DataBag::EmptyMutable();
-  ASSIGN_OR_RETURN(auto& result_db_impl, result_db->GetMutableImpl());
-  RETURN_IF_ERROR(internal::ExtractOp(&result_db_impl)(
-      casted_impl, schema, db->GetImpl(), fallbacks,
-      /*schema_databag=*/nullptr, /*schema_fallbacks=*/{}, /*max_depth=*/-1,
-      internal::CastingCallback(caster)));
-  result_db->UnsafeMakeImmutable();
-  return DataSlice::Create(std::move(casted_impl), x.GetShape(), schema,
-                           std::move(result_db), DataSlice::Wholeness::kWhole);
-}
 
 absl::Status AssertSchemasCompatible(
     const DataSlice& from_schema, const DataSlice& to_schema,
@@ -444,13 +291,12 @@ absl::Status MaybeFormatDeepDiffError(
     internal::DeepCastOp::AreSchemasCompatible schema_compatible_cb,
     absl::Status original_error) {
   if (!absl::IsInvalidArgument(original_error) || !schema.IsStructSchema() ||
-      schema.GetBag() == nullptr || schema.item().is_implicit_schema() ||
-      IsNoFollowSchema(schema.item())) {
+      schema.item().is_implicit_schema() || IsNoFollowSchema(schema.item())) {
     return original_error;
   }
   DataSlice from_schema = x.GetSchema();
   if (from_schema.item() == schema::kObject) {
-    if (x.GetBag() == nullptr) {
+    if (x.GetBag() == nullptr || schema.GetBag() == nullptr) {
       return original_error;
     }
     internal::DataItem narrowed = GetNarrowedSchema(x);
@@ -464,7 +310,10 @@ absl::Status MaybeFormatDeepDiffError(
     }
     from_schema = std::move(*ds);
   }
-  if (IsNoFollowSchema(from_schema.item())) {
+  // Non-struct `from_schema` (e.g. primitive/MASK -> bagless entity schema)
+  // still goes to `AssertSchemasCompatible` for the unsupported-cast error.
+  if (IsNoFollowSchema(from_schema.item()) ||
+      (schema.GetBag() == nullptr && from_schema.IsStructSchema())) {
     return original_error;
   }
   // `TraverseHelper::SchemaTransitions` returns empty transitions for
@@ -613,48 +462,39 @@ absl::StatusOr<DataSlice> DeepCast(
   });
 }
 
-absl::StatusOr<DataSlice> CastByExtracting(
-    const DataSlice& x, const internal::DataItem& schema_item,
-    bool allow_removing_attrs, bool allow_new_attrs,
-    bool allow_dict_as_entity) {
-  if (!schema_item.is_struct_schema()) {
-    return absl::InvalidArgumentError(absl::StrFormat(
-        "casting by extracting is only supported for entity schemas, got %v",
-        schema_item));
+absl::StatusOr<DataSlice> WithAdoptedSchema(const DataSlice& x,
+                                            const DataSlice& schema) {
+  if (!schema.IsStructSchema() || schema.GetBag() == nullptr ||
+      x.GetBag() == schema.GetBag()) {
+    return x;
   }
   ASSIGN_OR_RETURN(
-      DataSlice target_schema,
-      DataSlice::Create(schema_item, internal::DataItem(schema::kSchema),
-                        x.GetBag()));
-  RETURN_IF_ERROR(
-      AssertSchemasCompatible(x.GetSchema(), target_schema,
-                              {.allow_removing_attrs = allow_removing_attrs,
-                               .allow_new_attrs = allow_new_attrs,
-                               .allow_dict_as_entity = allow_dict_as_entity},
-                              IsProbablyCastableTo));
-  auto error_suffix = [&] {
-    auto to_schema_str = SchemaImplToStr(schema_item, x.GetBag());
-    return absl::StrFormat("when (deep) casting slice %s to entity schema %s",
-                           DataSliceRepr(x, {.show_databag_id = false}),
-                           to_schema_str);
-  };
-  if (allow_dict_as_entity && x.GetBag() != nullptr) {
-    ASSIGN_OR_RETURN(auto result, ExtractWithDictsAsEntities(x, schema_item),
-                     _ << error_suffix());
-    return result;
+      auto res_db,
+      WithAdoptedValues(x.GetBag() == nullptr ? nullptr : x.GetBag()->Freeze(),
+                        schema));
+  return x.WithBag(std::move(res_db));
+}
+
+absl::StatusOr<DataSlice> ToEntity(const DataSlice& slice,
+                                   const DataSlice& entity_schema,
+                                   const internal::DeepCastParams& params) {
+  DCHECK_OK(entity_schema.VerifyIsSchema());
+  const internal::DataItem& entity_schema_item = entity_schema.item();
+  DCHECK(entity_schema_item.is_struct_schema());
+  if (entity_schema_item.is_implicit_schema()) {
+    return absl::InvalidArgumentError(
+        "DataSlice cannot have an implicit schema as its schema");
   }
-  ASSIGN_OR_RETURN(auto x_with_schema, x.WithSchema(schema_item),
-                   _ << error_suffix());
-  auto cast_data_callback =
-      static_cast<absl::StatusOr<internal::DataSliceImpl> (*)(
-          const internal::DataSliceImpl&, const internal::DataItem&)>(
-          schema::CastDataTo);
-  ASSIGN_OR_RETURN(auto result,
-                   extract_utils_internal::ExtractWithSchema(
-                       x_with_schema, x_with_schema.GetSchema(),
-                       /*max_depth=*/-1, cast_data_callback),
-                   _ << error_suffix());
-  return result;
+  if (slice.GetSchemaImpl() == entity_schema_item) {
+    return WithAdoptedSchema(slice, entity_schema);
+  }
+  const internal::DataItem from_schema = GetNarrowedSchema(slice);
+  if (from_schema == entity_schema_item || from_schema == schema::kNone) {
+    ASSIGN_OR_RETURN(DataSlice adopted,
+                     WithAdoptedSchema(slice, entity_schema));
+    return adopted.WithSchema(entity_schema_item);
+  }
+  return DeepCast(slice, entity_schema, params, IsProbablyCastableTo);
 }
 
 }  // namespace casting_internal
@@ -801,55 +641,15 @@ absl::StatusOr<DataSlice> ToEntity(const DataSlice& slice,
     return absl::InvalidArgumentError(
         absl::StrFormat("expected an entity schema, got: %v", entity_schema));
   }
-  internal::DataItem from_schema = slice.GetSchemaImpl();
-  if (from_schema == entity_schema) {
-    return slice;
-  }
-  DataSlice slice_with_schema = slice;
-  if (from_schema == schema::kObject) {
-    // In case of OBJECT, we validate that the existing __schema__ attributes
-    // correspond to `entity_schema` and raise otherwise since we can end up
-    // with a bad state.
-    auto error_suffix = [&] {
-      return absl::StrFormat(
-          "when validating equivalence of existing __schema__ attributes with "
-          "the target schema during explicit cast to %v",
-          entity_schema);
-    };
-    ASSIGN_OR_RETURN(DataSlice obj_schema_slice, slice.GetObjSchema(),
-                     _ << error_suffix());
-    ASSIGN_OR_RETURN(
-        from_schema,
-        obj_schema_slice.VisitImpl(
-            [&](const auto& impl) -> absl::StatusOr<internal::DataItem> {
-              ASSIGN_OR_RETURN(internal::DataItem schema,
-                               schema::CommonSchema(impl),
-                               KodaErrorCausedByNoCommonSchemaError(
-                                   _, obj_schema_slice.GetBag()));
-              return schema.has_value() ? schema
-                                        : internal::DataItem(schema::kNone);
-            }),
-        _ << error_suffix());
-    if (from_schema.is_struct_schema()) {
-      // TODO: this is a temporary tradeoff to have some checks
-      // when casting Object to Entity. We should consider proper fix, where we
-      // validate the object schemas recursively (not only on the top level).
-      ASSIGN_OR_RETURN(slice_with_schema, slice.WithSchema(from_schema),
-                       _ << error_suffix());
-    }
-  }
-  if (from_schema == schema::kNone) {
-    return slice.VisitImpl([&](const auto& impl) -> absl::StatusOr<DataSlice> {
-      return DataSlice::Create(impl, slice.GetShape(), entity_schema,
-                               slice.GetBag());
-    });
-  }
-  if (from_schema == entity_schema) {
-    return slice.WithSchema(entity_schema);
-  }
-  return casting_internal::CastByExtracting(
-      slice_with_schema, entity_schema, allow_removing_attrs, allow_new_attrs,
-      allow_dict_as_entity);
+  ASSIGN_OR_RETURN(
+      DataSlice schema_ds,
+      DataSlice::Create(entity_schema, internal::DataItem(schema::kSchema),
+                        slice.GetBag()));
+  return casting_internal::ToEntity(
+      slice, schema_ds,
+      {.allow_removing_attrs = allow_removing_attrs,
+       .allow_new_attrs = allow_new_attrs,
+       .allow_dict_as_entity = allow_dict_as_entity});
 }
 
 absl::StatusOr<DataSlice> ToObject(const DataSlice& slice,

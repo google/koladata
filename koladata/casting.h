@@ -238,6 +238,19 @@ absl::StatusOr<DataSlice> DeepCast(
     std::optional<internal::DeepCastOp::CastingCallback> cast_data_cb =
         std::nullopt);
 
+// Adopts `schema`'s DataBag into `x` if `schema` is a bagged struct schema
+// from a different DataBag than `x`; returns `x` unchanged otherwise.
+absl::StatusOr<DataSlice> WithAdoptedSchema(const DataSlice& x,
+                                            const DataSlice& schema);
+
+// Two-bag variant of `ToEntity` used by `kd.schema.cast_to` to avoid adopting
+// `entity_schema`'s DataBag into `slice` prior to deep casting (which would
+// shadow same-ID NamedSchemas in `slice`'s DataBag).
+// Requires that `entity_schema` is a valid scalar struct schema.
+absl::StatusOr<DataSlice> ToEntity(const DataSlice& slice,
+                                   const DataSlice& entity_schema,
+                                   const internal::DeepCastParams& params = {});
+
 }  // namespace casting_internal
 }  // namespace koladata
 

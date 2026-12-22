@@ -137,19 +137,6 @@ class NamedSchemaOperator : public arolla::QExprOperator {
   }
 };
 
-absl::StatusOr<DataSlice> WithAdoptedSchema(const DataSlice& x,
-                                            const DataSlice& schema) {
-  if (schema.IsStructSchema() && x.GetBag() != schema.GetBag()) {
-    ASSIGN_OR_RETURN(
-        auto res_db,
-        WithAdoptedValues(
-            x.GetBag() == nullptr ? nullptr : x.GetBag()->Freeze(), schema));
-    return x.WithBag(std::move(res_db));
-  } else {
-    return x;
-  }
-}
-
 }  // namespace
 
 absl::StatusOr<arolla::OperatorPtr> NewSchemaOperatorFamily::DoGetOperator(
@@ -214,6 +201,9 @@ absl::StatusOr<DataSlice> InternalMaybeNamedSchema(
 
 absl::StatusOr<DataSlice> CastTo(const DataSlice& x, const DataSlice& schema) {
   RETURN_IF_ERROR(schema.VerifyIsSchema());
+  if (schema.IsStructSchema()) {
+    return casting_internal::ToEntity(x, schema);
+  }
   if (schema.item() == schema::kObject &&
       x.GetSchemaImpl().is_struct_schema()) {
     // If the slice is empty and has no bag, we don't need to create a bag to
@@ -232,8 +222,7 @@ absl::StatusOr<DataSlice> CastTo(const DataSlice& x, const DataSlice& schema) {
     DCHECK(res.GetBag() != nullptr);
     return res.UnsafeMakeWholeOnImmutableDb();
   }
-  ASSIGN_OR_RETURN(auto x_with_bag, WithAdoptedSchema(x, schema));
-  return ::koladata::CastToExplicit(x_with_bag, schema.item(),
+  return ::koladata::CastToExplicit(x, schema.item(),
                                     {.validate_schema = true});
 }
 
@@ -264,14 +253,16 @@ absl::StatusOr<DataSlice> DeepCastTo(const DataSlice& x,
 absl::StatusOr<DataSlice> InternalCastToImplicit(const DataSlice& x,
                                                  const DataSlice& schema) {
   RETURN_IF_ERROR(schema.VerifyIsSchema());
-  ASSIGN_OR_RETURN(auto x_with_bag, WithAdoptedSchema(x, schema));
+  ASSIGN_OR_RETURN(auto x_with_bag,
+                   casting_internal::WithAdoptedSchema(x, schema));
   return ::koladata::CastToImplicit(x_with_bag, schema.item());
 }
 
 absl::StatusOr<DataSlice> InternalCastToNarrow(const DataSlice& x,
                                                const DataSlice& schema) {
   RETURN_IF_ERROR(schema.VerifyIsSchema());
-  ASSIGN_OR_RETURN(auto x_with_bag, WithAdoptedSchema(x, schema));
+  ASSIGN_OR_RETURN(auto x_with_bag,
+                   casting_internal::WithAdoptedSchema(x, schema));
   return ::koladata::CastToNarrow(x_with_bag, schema.item());
 }
 

@@ -220,6 +220,55 @@ class SchemaCastToTest(parameterized.TestCase):
     result = kd.schema.cast_to(obj, expected.get_schema())
     testing.assert_equivalent(result, expected)
 
+  def test_object_to_entity_casting_heterogeneous_schemas(self):
+    objs = kd.slice([kd.obj(x=1), kd.obj(x='2'), kd.obj(kd.new(x=3.5))])
+    schema = kd.schema.new_schema(x=schema_constants.FLOAT32)
+    result = kd.schema.cast_to(objs, schema)
+    testing.assert_equivalent(
+        result,
+        schema.new(x=ds([1.0, 2.0, 3.5], schema_constants.FLOAT32)),
+    )
+
+  def test_object_to_entity_same_schema_with_object_field(self):
+    db = data_bag.DataBag.empty_mutable()
+    schema = db.named_schema('WithObj', x=schema_constants.OBJECT)
+    entity = db.new(x=1, schema=schema)
+    obj = entity.embed_schema()
+
+    testing.assert_equal(kd.schema.cast_to(obj, schema), entity)
+
+    partial = ds([obj, None])
+    testing.assert_equal(kd.schema.cast_to(partial, schema), ds([entity, None]))
+
+    schema2 = kd.named_schema('WithObj', x=schema_constants.OBJECT)
+    testing.assert_equivalent(kd.schema.cast_to(obj, schema2), entity)
+
+    empty_bagged = ds([None], schema_constants.OBJECT).with_bag(db)
+    testing.assert_equal(
+        kd.schema.cast_to(empty_bagged, schema), ds([None], schema)
+    )
+
+  def test_cross_bag_nested_named_schema_no_shadowing(self):
+    inner1 = kd.named_schema('Inner', x=schema_constants.INT32)
+    outer1 = kd.new(inner=inner1.new(x=1))
+
+    inner2 = kd.named_schema('Inner', x=schema_constants.FLOAT64)
+    outer2_schema = kd.schema.new_schema(inner=inner2)
+
+    testing.assert_equivalent(
+        kd.schema.cast_to(outer1, outer2_schema),
+        outer2_schema.new(inner=inner2.new(x=1.0)),
+    )
+
+    mixed_objs = kd.slice([
+        kd.obj(inner1.new(x=1)),
+        kd.obj(kd.new(x=2)),
+    ])
+    testing.assert_equivalent(
+        kd.schema.cast_to(mixed_objs, inner2),
+        inner2.new(x=ds([1.0, 2.0], schema_constants.FLOAT64)),
+    )
+
   def test_casting_object_to_named_schema(self):
     db = data_bag.DataBag.empty_mutable()
     obj = db.new(x=1).embed_schema()
@@ -352,7 +401,7 @@ class SchemaCastToTest(parameterized.TestCase):
     x = ds([1, entity.embed_schema()])
     with self.assertRaisesRegex(
         ValueError,
-        'cannot find a common schema',
+        r'cannot cast values .* to schema',
     ):
       kd.schema.cast_to(x, entity.get_schema())
 
@@ -430,6 +479,60 @@ class SchemaCastToTest(parameterized.TestCase):
         ValueError, 'without DataBag is currently not supported'
     ):
       _ = kd.schema.cast_to(x, EMPTY_SCHEMA_FLOAT32)
+
+  def test_no_bag_target_schema_errors(self):
+    for name, src in (
+        ('object', kd.obj(x=1)),
+        ('bagged_entity', kd.new(x=1)),
+    ):
+      with self.subTest(name):
+        with self.assertRaisesRegex(ValueError, 'requires a non-null DataBag'):
+          kd.schema.cast_to(src, EMPTY_SCHEMA_INT32)
+
+  def test_nofollow_schemas_raise(self):
+    inner = kd.new(x=1)
+    nf_inner = kd.nofollow(inner)
+    target = kd.schema.new_schema(x=schema_constants.INT32)
+    for name, src, dst in (
+        ('root_non_matching', nf_inner, target),
+        (
+            'nested_non_matching',
+            kd.new(nf=nf_inner),
+            kd.schema.new_schema(nf=target),
+        ),
+    ):
+      with self.subTest(name):
+        with self.assertRaisesRegex(ValueError, 'NoFollow schema'):
+          kd.schema.cast_to(src, dst)
+
+  def test_empty_object_and_none_target_schemas(self):
+    implicit_schema = kd.obj(x=1).get_obj_schema()
+    target_schema = kd.schema.new_schema(x=schema_constants.INT32)
+    db1 = data_bag.DataBag.empty_mutable()
+    for schema_const in (schema_constants.OBJECT, schema_constants.NONE):
+      with self.subTest(implicit=schema_const):
+        with self.assertRaisesRegex(
+            ValueError, 'DataSlice cannot have an implicit schema as its schema'
+        ):
+          kd.schema.cast_to(ds([None], schema_const), implicit_schema)
+      with self.subTest(cross_bag=schema_const):
+        empty_in_db1 = ds([None], schema_const).with_bag(db1)
+        res = kd.schema.cast_to(empty_in_db1, target_schema)
+        testing.assert_equivalent(res, ds([None], target_schema))
+
+  def test_no_bag_target_schema_same_schema_preserves_mutable_bag(self):
+    db = data_bag.DataBag.empty_mutable()
+    e = db.new(x=1)
+    res_entity = kd.schema.cast_to(e, e.get_schema().no_bag())
+    self.assertTrue(res_entity.get_bag().is_mutable())
+    self.assertEqual(res_entity.get_bag().fingerprint, db.fingerprint)
+    testing.assert_equal(res_entity, e)
+
+    obj = e.embed_schema()
+    res_obj = kd.schema.cast_to(obj, e.get_schema().no_bag())
+    self.assertTrue(res_obj.get_bag().is_mutable())
+    self.assertEqual(res_obj.get_bag().fingerprint, db.fingerprint)
+    testing.assert_equal(res_obj, e)
 
   def test_boxing(self):
     testing.assert_equal(
