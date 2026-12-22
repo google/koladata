@@ -2182,14 +2182,30 @@ class ToPyTest(parameterized.TestCase):
       _ = py_conversions.to_py(root)
 
   def test_sorted_attributes_repr(self):
-    self.assertEqual(
-        repr(py_conversions.to_py(fns.obj(b=1, a=2, c=3))),
-        'namespace(a=2, b=1, c=3)',
+    obj = fns.obj(j=9, i=8, h=7, g=6, f=5, e=4, d=3, c=2, b=1, a=0)
+    entity = fns.new(j=9, i=8, h=7, g=6, f=5, e=4, d=3, c=2, b=1, a=0)
+    dct = fns.dict({
+        'j': 9,
+        'i': 8,
+        'h': 7,
+        'g': 6,
+        'f': 5,
+        'e': 4,
+        'd': 3,
+        'c': 2,
+        'b': 1,
+        'a': 0,
+    })
+    expected_repr = (
+        'namespace(a=0, b=1, c=2, d=3, e=4, f=5, g=6, h=7, i=8, j=9)'
     )
-    self.assertEqual(
-        repr(py_conversions.to_py(fns.new(b=1, a=2, c=3))),
-        'namespace(a=2, b=1, c=3)',
-    )
+    self.assertEqual(repr(py_conversions.to_py(obj)), expected_repr)
+    self.assertEqual(repr(py_conversions.to_py(entity)), expected_repr)
+    for x in (obj, entity, dct):
+      self.assertEqual(
+          repr(py_conversions.to_py(x, output_class=_py_types.SimpleNamespace)),
+          expected_repr,
+      )
 
   def test_missing_import(self):
     x = fns.obj(a=1, b='x')

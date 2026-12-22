@@ -438,17 +438,16 @@ class ToPyVisitor : public internal::AbstractVisitor {
       return absl::OkStatus();
     };
 
+    // Sort attribute names to ensure deterministic order.
+    absl::InlinedVector<size_t, 16> indices(attr_names.size());
+    std::iota(indices.begin(), indices.end(), 0);
+    std::sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
+      return attr_names[a] < attr_names[b];
+    });
+
     const bool has_concrete_type =
         target_class != nullptr && !Py_IsNone(target_class);
     if (!has_concrete_type) {
-      // Sort attribute names to ensure deterministic order.
-      // TODO: Sort attribute names for concrete output classes
-      // (e.g. SimpleNamespace) as well.
-      absl::InlinedVector<size_t, 16> indices(attr_names.size());
-      std::iota(indices.begin(), indices.end(), 0);
-      std::sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
-        return attr_names[a] < attr_names[b];
-      });
       for (size_t i : indices) {
         if (!include_missing_attrs_ && !attr_values[i].has_value()) {
           continue;
@@ -459,7 +458,7 @@ class ToPyVisitor : public internal::AbstractVisitor {
         RETURN_IF_ERROR(add_attr(attr_names[i], std::move(py_value)));
       }
     } else {
-      for (size_t i = 0; i < attr_names.size(); ++i) {
+      for (size_t i : indices) {
         absl::string_view attr_name = attr_names[i];
         const DataItem& attr_value = attr_values[i];
 
