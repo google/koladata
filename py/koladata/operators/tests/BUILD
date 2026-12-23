@@ -6280,6 +6280,26 @@ py_test(
 )
 
 py_test(
+    name = "schema_internal_deep_cast_to_narrow_test",
+    srcs = ["schema_internal_deep_cast_to_narrow_test.py"],
+    deps = [
+        "//py:python_path",
+        "//py/koladata/expr:input_container",
+        "//py/koladata/expr:view",
+        "//py/koladata/operators:kde_operators",
+        "//py/koladata/operators/tests/util:qtypes",
+        "//py/koladata/testing",
+        "//py/koladata/types:data_bag",
+        "//py/koladata/types:data_slice",
+        "//py/koladata/types:literal_operator",
+        "//py/koladata/types:schema_constants",
+        "@com_google_absl_py//absl/testing:absltest",
+        "@com_google_absl_py//absl/testing:parameterized",
+        "@com_google_arolla//py/arolla",
+    ],
+)
+
+py_test(
     name = "functor_call_test",
     srcs = ["functor_call_test.py"],
     deps = [

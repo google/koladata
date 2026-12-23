@@ -447,6 +447,7 @@ OPERATOR("kd.schema.internal_cast_to_implicit", InternalCastToImplicit,
          "kd.schema.cast_to_implicit");
 OPERATOR("kd.schema.internal_cast_to_narrow", InternalCastToNarrow,
          "kd.schema.cast_to_narrow");
+OPERATOR("kd.schema.internal_deep_cast_to_narrow", InternalDeepCastToNarrow);
 OPERATOR("kd.schema.is_dict_schema", IsDictSchema);
 OPERATOR("kd.schema.is_entity_schema", IsEntitySchema);
 OPERATOR("kd.schema.is_itemid_schema", IsItemIdSchema);

@@ -15,6 +15,7 @@
 #include "koladata/operators/schema.h"
 
 #include <memory>
+#include <optional>
 #include <utility>
 
 #include "absl/log/check.h"
@@ -41,13 +42,16 @@
 #include "koladata/data_slice_qtype.h"
 #include "koladata/data_slice_repr.h"
 #include "koladata/error_repr_utils.h"
+#include "koladata/internal/casting.h"
 #include "koladata/internal/data_item.h"
+#include "koladata/internal/data_slice.h"
 #include "koladata/internal/dtype.h"
 #include "koladata/internal/object_id.h"
 #include "koladata/internal/op_utils/agg_common_schema.h"
 #include "koladata/internal/op_utils/deep_cast.h"
 #include "koladata/internal/op_utils/qexpr.h"
 #include "koladata/internal/schema_attrs.h"
+#include "koladata/internal/schema_utils.h"
 #include "koladata/metadata_utils.h"
 #include "koladata/object_factories.h"
 #include "koladata/operators/utils.h"
@@ -137,6 +141,79 @@ class NamedSchemaOperator : public arolla::QExprOperator {
   }
 };
 
+// Returns true if `from_schema -> to_schema` is a same-kind numeric narrowing
+// (`INT64 -> INT32` or `FLOAT64 -> FLOAT32`).
+bool IsNumericNarrowing(const internal::DataItem& from_schema,
+                        const internal::DataItem& to_schema) {
+  return (from_schema == schema::kInt64 && to_schema == schema::kInt32) ||
+         (from_schema == schema::kFloat64 && to_schema == schema::kFloat32);
+}
+
+// Returns true if `from_schema` is not statically incompatible with `to_schema`
+// for narrow-casting (`OBJECT` is validated dynamically on the data; struct
+// schemas are validated recursively by `DeepCastOp`).
+bool IsProbablyNarrowCastableTo(const internal::DataItem& from_schema,
+                                const internal::DataItem& to_schema,
+                                bool allow_numeric_narrowing) {
+  DCHECK(from_schema.is_schema());
+  DCHECK(to_schema.is_schema());
+  if (from_schema == schema::kObject) {
+    return true;
+  }
+  if (from_schema.holds_value<internal::ObjectId>() &&
+      (to_schema.holds_value<internal::ObjectId>() ||
+       to_schema == schema::kObject)) {
+    return true;
+  }
+  return (allow_numeric_narrowing &&
+          IsNumericNarrowing(from_schema, to_schema)) ||
+         schema::IsImplicitlyCastableTo(from_schema, to_schema);
+}
+
+// Narrowing leaf-cast callback for `InternalDeepCastToNarrow`. For `OBJECT`
+// leaves, dynamically validates the underlying data schema (allowing implicit
+// promotion or same-kind numeric narrowing when `allow_numeric_narrowing` is
+// true; non-empty `OBJECT -> ITEMID`/`NONE` and non-`DType` `OBJECT -> SCHEMA`
+// fail naturally via `schema::GetDataSchema`). Non-`OBJECT` leaves are already
+// statically checked by `DeepCastOp` before this callback runs.
+absl::StatusOr<internal::DataSliceImpl> CastDataToNarrow(
+    const internal::DataSliceImpl& values, const internal::DataItem& src_schema,
+    const internal::DataItem& target_schema, bool allow_numeric_narrowing) {
+  DCHECK(!target_schema.is_struct_schema() && target_schema != schema::kObject);
+  DCHECK_GT(values.present_count(), 0);
+  if (src_schema == schema::kObject) {
+    if (target_schema.is_primitive_schema() &&
+        values.dtype() == target_schema.value<schema::DType>().qtype()) {
+      return values;
+    }
+    const internal::DataItem data_schema = schema::GetDataSchema(values);
+    if (!data_schema.has_value() ||
+        !(schema::IsImplicitlyCastableTo(data_schema, target_schema) ||
+          (allow_numeric_narrowing &&
+           IsNumericNarrowing(data_schema, target_schema)))) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "unsupported narrowing cast from %v to %v",
+          data_schema.has_value() ? data_schema : src_schema, target_schema));
+    }
+  }
+  return schema::CastDataTo(values, target_schema);
+}
+
+absl::StatusOr<internal::DeepCastParams> ParseDeepCastParams(
+    const DataSlice& allow_removing_attrs, const DataSlice& allow_new_attrs,
+    const DataSlice& allow_dict_as_entity) {
+  RETURN_IF_ERROR(ExpectPresentScalar("allow_removing_attrs",
+                                      allow_removing_attrs, schema::kBool));
+  RETURN_IF_ERROR(
+      ExpectPresentScalar("allow_new_attrs", allow_new_attrs, schema::kBool));
+  RETURN_IF_ERROR(ExpectPresentScalar("allow_dict_as_entity",
+                                      allow_dict_as_entity, schema::kBool));
+  return internal::DeepCastParams{
+      .allow_removing_attrs = allow_removing_attrs.item().value<bool>(),
+      .allow_new_attrs = allow_new_attrs.item().value<bool>(),
+      .allow_dict_as_entity = allow_dict_as_entity.item().value<bool>(),
+  };
+}
 }  // namespace
 
 absl::StatusOr<arolla::OperatorPtr> NewSchemaOperatorFamily::DoGetOperator(
@@ -232,22 +309,59 @@ absl::StatusOr<DataSlice> DeepCastTo(const DataSlice& x,
                                      const DataSlice& allow_new_attrs,
                                      const DataSlice& allow_dict_as_entity) {
   RETURN_IF_ERROR(schema.VerifyIsSchema());
-  RETURN_IF_ERROR(ExpectPresentScalar("allow_removing_attrs",
-                                      allow_removing_attrs, schema::kBool));
-  RETURN_IF_ERROR(
-      ExpectPresentScalar("allow_new_attrs", allow_new_attrs, schema::kBool));
-  RETURN_IF_ERROR(ExpectPresentScalar("allow_dict_as_entity",
-                                      allow_dict_as_entity, schema::kBool));
+  ASSIGN_OR_RETURN(internal::DeepCastParams params,
+                   ParseDeepCastParams(allow_removing_attrs, allow_new_attrs,
+                                       allow_dict_as_entity));
   if (!schema.IsStructSchema() && schema.item() != schema::kObject) {
     return ::koladata::CastToExplicit(x, schema.item());
   }
-  internal::DeepCastParams params{
-      .allow_removing_attrs = allow_removing_attrs.item().value<bool>(),
-      .allow_new_attrs = allow_new_attrs.item().value<bool>(),
-      .allow_dict_as_entity = allow_dict_as_entity.item().value<bool>(),
-  };
   return casting_internal::DeepCast(x, schema, params,
                                     casting_internal::IsProbablyDeepCastableTo);
+}
+
+absl::StatusOr<DataSlice> InternalDeepCastToNarrow(
+    const DataSlice& x, const DataSlice& schema,
+    const DataSlice& allow_removing_attrs, const DataSlice& allow_new_attrs,
+    const DataSlice& allow_dict_as_entity,
+    const DataSlice& allow_numeric_narrowing) {
+  RETURN_IF_ERROR(schema.VerifyIsSchema());
+  ASSIGN_OR_RETURN(internal::DeepCastParams params,
+                   ParseDeepCastParams(allow_removing_attrs, allow_new_attrs,
+                                       allow_dict_as_entity));
+  RETURN_IF_ERROR(ExpectPresentScalar("allow_numeric_narrowing",
+                                      allow_numeric_narrowing, schema::kBool));
+  const bool numeric_narrowing = allow_numeric_narrowing.item().value<bool>();
+  if (!schema.IsStructSchema() && schema.item() != schema::kObject) {
+    if (numeric_narrowing && (schema.item() == schema::kInt32 ||
+                              schema.item() == schema::kFloat32)) {
+      const internal::DataItem from_schema =
+          x.GetSchemaImpl() == schema::kObject
+              ? x.VisitImpl([](const auto& impl) {
+                  return schema::GetDataSchema(impl);
+                })
+              : x.GetSchemaImpl();
+      if (IsNumericNarrowing(from_schema, schema.item())) {
+        return ::koladata::CastToExplicit(x, schema.item());
+      }
+    }
+    return ::koladata::CastToNarrow(x, schema.item());
+  }
+  auto schema_compatible_cb = [numeric_narrowing](
+                                  const internal::DataItem& from_schema,
+                                  const internal::DataItem& to_schema) {
+    return IsProbablyNarrowCastableTo(from_schema, to_schema,
+                                      numeric_narrowing);
+  };
+  auto cast_data_cb = [numeric_narrowing](
+                          const internal::DataSliceImpl& values,
+                          const internal::DataItem& src_schema,
+                          const internal::DataItem& target_schema) {
+    return CastDataToNarrow(values, src_schema, target_schema,
+                            numeric_narrowing);
+  };
+  return casting_internal::DeepCast(
+      x, schema, params, schema_compatible_cb,
+      internal::DeepCastOp::CastingCallback(cast_data_cb));
 }
 
 absl::StatusOr<DataSlice> InternalCastToImplicit(const DataSlice& x,

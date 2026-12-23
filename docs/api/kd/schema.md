@@ -251,6 +251,45 @@ Args:
   x: DataSlice to cast.
   schema: Schema to cast to. Must be a scalar.</code></pre>
 
+### `kd.schema.internal_deep_cast_to_narrow(x, schema, *, allow_removing_attrs=False, allow_new_attrs=False, allow_dict_as_entity=False, allow_numeric_narrowing=False)` {#kd.schema.internal_deep_cast_to_narrow}
+
+<pre class="no-copy"><code class="lang-text no-auto-prettify">Returns `x` casted to provided `schema` using narrowing casting rules.
+
+Like `kd.schema.deep_cast_to`, struct targets always perform deep casting even
+when `x.get_schema().get_itemid() == schema.get_itemid()`. In contrast to
+`kd.schema.deep_cast_to`, primitive conversions follow implicit type promotion
+rules (e.g. INT32 -&gt; INT64 -&gt; FLOAT32 -&gt; FLOAT64) and allow narrowing OBJECT
+values when the underlying data is implicitly castable to the target schema,
+rather than permissive explicit coercions (such as STRING -&gt; INT32 or
+FLOAT32 -&gt; INT32). When casting to `kd.OBJECT` (at the root or nested
+positions), reachable entities are recursively converted to objects with
+implicit schemas whose attributes have `kd.OBJECT` schema, lists get
+`LIST[OBJECT]` schema, and dicts get `DICT{OBJECT, OBJECT}` schema; `ITEMID`
+and `SCHEMA` cannot be cast to `kd.OBJECT`. `NoFollow` schemas are not
+supported.
+
+Args:
+  x: DataSlice to cast.
+  schema: Schema to cast to.
+  allow_removing_attrs: If True, the `schema` may omit attributes that are
+    present in `x.get_schema()`. The values of such attributes would be
+    omitted from the result.
+  allow_new_attrs: If True, the `schema` may have additional attributes that
+    are not present in `x.get_schema()`. Additional attributes are set to
+    missing values.
+  allow_dict_as_entity: If True, dicts with STRING keys in `x` can be cast to
+    entities. Dicts with OBJECT keys are also supported, but their non-STRING
+    keys are ignored. Dict items whose keys are not attribute names of the
+    entity schema are ignored, and attributes missing in a dict are set to
+    missing values, regardless of `allow_removing_attrs` and
+    `allow_new_attrs`. The same dict cast to the same entity schema results in
+    the same entity; casting the same dict to multiple different entity
+    schemas raises an error.
+  allow_numeric_narrowing: If True, also allows same-kind numeric narrowing:
+    FLOAT64 -&gt; FLOAT32 (IEEE 754 rounding; out-of-range values saturate to
+    +-inf) and range-checked INT64 -&gt; INT32 (raising on values outside the
+    INT32 range). Cross-kind conversions such as FLOAT -&gt; INT remain rejected.</code></pre>
+
 ### `kd.schema.internal_maybe_named_schema(name_or_schema)` {#kd.schema.internal_maybe_named_schema}
 
 <pre class="no-copy"><code class="lang-text no-auto-prettify">Converts a string to a named schema, passes through schema otherwise.

@@ -94,6 +94,13 @@ absl::StatusOr<DataSlice> DeepCastTo(const DataSlice& x,
                                      const DataSlice& allow_new_attrs,
                                      const DataSlice& allow_dict_as_entity);
 
+// kd.schema.internal_deep_cast_to_narrow operator.
+absl::StatusOr<DataSlice> InternalDeepCastToNarrow(
+    const DataSlice& x, const DataSlice& schema,
+    const DataSlice& allow_removing_attrs, const DataSlice& allow_new_attrs,
+    const DataSlice& allow_dict_as_entity,
+    const DataSlice& allow_numeric_narrowing);
+
 // kd.schema._unsafe_cast_to operator.
 absl::StatusOr<DataSlice> UnsafeCastTo(const DataSlice& x,
                                        const DataSlice& schema);
