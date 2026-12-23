@@ -30,16 +30,15 @@ namespace koladata::extract_utils_internal {
 
 absl::StatusOr<DataSlice> ExtractWithSchema(
     const DataSlice& ds, const DataSlice& schema, int max_depth,
-    const std::optional<internal::CastingCallback>& casting_callback,
     const std::optional<internal::LeafCallback>& leaf_callback) {
-  if (ds.GetBag() == nullptr) {
+  const auto& db = ds.GetBag();
+  if (db == nullptr) {
     if (ds.present_count() == 0) {
       return ExtractWithSchema(ds.WithBag(DataBag::GetStaticEmpty()), schema,
-                               max_depth, casting_callback, leaf_callback);
+                               max_depth, leaf_callback);
     }
     return absl::InvalidArgumentError("cannot extract without a DataBag");
   }
-  const auto& db = ds.GetBag();
   const auto& schema_db = schema.GetBag();
   if (ds.IsWhole() && db == schema_db && max_depth == -1) {
     return ds;
@@ -48,6 +47,7 @@ absl::StatusOr<DataSlice> ExtractWithSchema(
   const auto& schema_impl = schema.impl<internal::DataItem>();
   FlattenFallbackFinder fb_finder(*db);
   auto fallbacks_span = fb_finder.GetFlattenFallbacks();
+  const internal::DataBagImpl& db_impl = db->GetImpl();
   return ds.VisitImpl([&](const auto& impl) -> absl::StatusOr<DataSlice> {
     auto result_db = DataBag::EmptyMutable();
     ASSIGN_OR_RETURN(auto& result_db_impl, result_db->GetMutableImpl());
@@ -55,16 +55,16 @@ absl::StatusOr<DataSlice> ExtractWithSchema(
     if (schema_db != nullptr && schema_db != db) {
       FlattenFallbackFinder schema_fb_finder(*schema_db);
       auto schema_fallbacks = schema_fb_finder.GetFlattenFallbacks();
-      RETURN_IF_ERROR(extract_op(
-          impl, schema_impl, db->GetImpl(), std::move(fallbacks_span),
-          &(schema_db->GetImpl()), std::move(schema_fallbacks), max_depth,
-          casting_callback, leaf_callback));
+      RETURN_IF_ERROR(
+          extract_op(impl, schema_impl, db_impl, std::move(fallbacks_span),
+                     &(schema_db->GetImpl()), std::move(schema_fallbacks),
+                     max_depth, leaf_callback));
     } else {
-      RETURN_IF_ERROR(extract_op(
-          impl, schema_impl, db->GetImpl(), std::move(fallbacks_span),
-          /*schema_databag=*/nullptr,
-          /*schema_fallbacks=*/internal::DataBagImpl::FallbackSpan(), max_depth,
-          casting_callback, leaf_callback));
+      RETURN_IF_ERROR(
+          extract_op(impl, schema_impl, db_impl, std::move(fallbacks_span),
+                     /*schema_databag=*/nullptr,
+                     /*schema_fallbacks=*/internal::DataBagImpl::FallbackSpan(),
+                     max_depth, leaf_callback));
     }
     result_db->UnsafeMakeImmutable();
     return DataSlice::Create(impl, ds.GetShape(), schema_impl,

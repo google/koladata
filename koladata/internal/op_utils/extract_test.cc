@@ -27,12 +27,10 @@
 #include "arolla/util/status_macros_backport.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
-#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "arolla/dense_array/dense_array.h"
 #include "arolla/util/fingerprint.h"
 #include "arolla/util/text.h"
-#include "koladata/internal/casting.h"
 #include "koladata/internal/data_bag.h"
 #include "koladata/internal/data_item.h"
 #include "koladata/internal/data_slice.h"
@@ -74,11 +72,6 @@ struct LeafCollector {
 class ExtractTest : public DeepOpTest {};
 
 class ShallowCloneTest : public DeepOpTest {};
-
-absl::StatusOr<DataSliceImpl> CastSliceTo(const DataSliceImpl& slice,
-                                          const DataItem& schema) {
-  return schema::CastDataTo(slice, schema);
-}
 
 INSTANTIATE_TEST_SUITE_P(MainOrFallback, ExtractTest,
                          ::testing::ValuesIn(test_param_values));
@@ -1422,8 +1415,7 @@ TEST_P(ExtractTest, MaxDepthSliceOfListsSingleAllocation) {
 
       ASSERT_OK(ExtractOp(result_db.get())(
           root_ds, obj_dtype, *GetMainDb(db), {GetFallbackDb(db).get()},
-          nullptr, {}, /*max_depth=*/2, /*casting_callback=*/std::nullopt,
-          leaf_collector));
+          nullptr, {}, /*max_depth=*/2, leaf_collector));
 
       ASSERT_NE(result_db.get(), db.get());
       EXPECT_THAT(result_db, DataBagEqual(*expected_db));
@@ -1442,10 +1434,9 @@ TEST_P(ExtractTest, MaxDepthSliceOfListsSingleAllocation) {
     DataBagImplPtr result_db = DataBagImpl::CreateEmptyDatabag();
     LeafCollector leaf_collector;
 
-    ASSERT_OK(ExtractOp(result_db.get())(
-        root_ds, obj_dtype, *GetMainDb(db), {GetFallbackDb(db).get()}, nullptr,
-        {}, /*max_depth=*/1, /*casting_callback=*/std::nullopt,
-        leaf_collector));
+    ASSERT_OK(ExtractOp(result_db.get())(root_ds, obj_dtype, *GetMainDb(db),
+                                         {GetFallbackDb(db).get()}, nullptr, {},
+                                         /*max_depth=*/1, leaf_collector));
 
     ASSERT_NE(result_db.get(), db.get());
     EXPECT_THAT(result_db, DataBagEqual(*expected_db));
@@ -1461,10 +1452,9 @@ TEST_P(ExtractTest, MaxDepthSliceOfListsSingleAllocation) {
     DataBagImplPtr result_db = DataBagImpl::CreateEmptyDatabag();
     LeafCollector leaf_collector;
 
-    ASSERT_OK(ExtractOp(result_db.get())(
-        root_ds, obj_dtype, *GetMainDb(db), {GetFallbackDb(db).get()}, nullptr,
-        {}, /*max_depth=*/0, /*casting_callback=*/std::nullopt,
-        leaf_collector));
+    ASSERT_OK(ExtractOp(result_db.get())(root_ds, obj_dtype, *GetMainDb(db),
+                                         {GetFallbackDb(db).get()}, nullptr, {},
+                                         /*max_depth=*/0, leaf_collector));
 
     ASSERT_NE(result_db.get(), db.get());
     EXPECT_THAT(result_db, DataBagEqual(*expected_db));
@@ -1564,8 +1554,7 @@ TEST_P(ExtractTest, MaxDepthSliceOfListsMultipleAllocation) {
 
       ASSERT_OK(ExtractOp(result_db.get())(
           root_ds, obj_dtype, *GetMainDb(db), {GetFallbackDb(db).get()},
-          nullptr, {}, /*max_depth=*/2, /*casting_callback=*/std::nullopt,
-          leaf_collector));
+          nullptr, {}, /*max_depth=*/2, leaf_collector));
 
       ASSERT_NE(result_db.get(), db.get());
       EXPECT_THAT(result_db, DataBagEqual(*expected_db));
@@ -1584,10 +1573,9 @@ TEST_P(ExtractTest, MaxDepthSliceOfListsMultipleAllocation) {
     DataBagImplPtr result_db = DataBagImpl::CreateEmptyDatabag();
     LeafCollector leaf_collector;
 
-    ASSERT_OK(ExtractOp(result_db.get())(
-        root_ds, obj_dtype, *GetMainDb(db), {GetFallbackDb(db).get()}, nullptr,
-        {}, /*max_depth=*/1, /*casting_callback=*/std::nullopt,
-        leaf_collector));
+    ASSERT_OK(ExtractOp(result_db.get())(root_ds, obj_dtype, *GetMainDb(db),
+                                         {GetFallbackDb(db).get()}, nullptr, {},
+                                         /*max_depth=*/1, leaf_collector));
 
     ASSERT_NE(result_db.get(), db.get());
     EXPECT_THAT(result_db, DataBagEqual(*expected_db));
@@ -1603,10 +1591,9 @@ TEST_P(ExtractTest, MaxDepthSliceOfListsMultipleAllocation) {
     DataBagImplPtr result_db = DataBagImpl::CreateEmptyDatabag();
     LeafCollector leaf_collector;
 
-    ASSERT_OK(ExtractOp(result_db.get())(
-        root_ds, obj_dtype, *GetMainDb(db), {GetFallbackDb(db).get()}, nullptr,
-        {}, /*max_depth=*/0, /*casting_callback=*/std::nullopt,
-        leaf_collector));
+    ASSERT_OK(ExtractOp(result_db.get())(root_ds, obj_dtype, *GetMainDb(db),
+                                         {GetFallbackDb(db).get()}, nullptr, {},
+                                         /*max_depth=*/0, leaf_collector));
 
     ASSERT_NE(result_db.get(), db.get());
     EXPECT_THAT(result_db, DataBagEqual(*expected_db));
@@ -1739,8 +1726,7 @@ TEST_P(ExtractTest, MaxDepth) {
 
       ASSERT_OK(ExtractOp(result_db.get())(
           root_obj, obj_dtype, *GetMainDb(db), {GetFallbackDb(db).get()},
-          nullptr, {}, /*max_depth=*/3, /*casting_callback=*/std::nullopt,
-          leaf_collector));
+          nullptr, {}, /*max_depth=*/3, leaf_collector));
 
       ASSERT_NE(result_db.get(), db.get());
       EXPECT_THAT(result_db, DataBagEqual(*expected_db));
@@ -1763,9 +1749,7 @@ TEST_P(ExtractTest, MaxDepth) {
     LeafCollector leaf_collector;
     ASSERT_OK(ExtractOp(result_db.get())(root_obj, obj_dtype, *GetMainDb(db),
                                          {GetFallbackDb(db).get()}, nullptr, {},
-                                         /*max_depth=*/2,
-                                         /*casting_callback=*/std::nullopt,
-                                         leaf_collector));
+                                         /*max_depth=*/2, leaf_collector));
 
     ASSERT_NE(result_db.get(), db.get());
     EXPECT_THAT(result_db, DataBagEqual(*expected_db));
@@ -1784,9 +1768,7 @@ TEST_P(ExtractTest, MaxDepth) {
     LeafCollector leaf_collector;
     ASSERT_OK(ExtractOp(result_db.get())(root_obj, obj_dtype, *GetMainDb(db),
                                          {GetFallbackDb(db).get()}, nullptr, {},
-                                         /*max_depth=*/1,
-                                         /*casting_callback=*/std::nullopt,
-                                         leaf_collector));
+                                         /*max_depth=*/1, leaf_collector));
 
     ASSERT_NE(result_db.get(), db.get());
     EXPECT_THAT(result_db, DataBagEqual(*expected_db));
@@ -1803,9 +1785,7 @@ TEST_P(ExtractTest, MaxDepth) {
     LeafCollector leaf_collector;
     ASSERT_OK(ExtractOp(result_db.get())(root_obj, obj_dtype, *GetMainDb(db),
                                          {GetFallbackDb(db).get()}, nullptr, {},
-                                         /*max_depth=*/0,
-                                         /*casting_callback=*/std::nullopt,
-                                         leaf_collector));
+                                         /*max_depth=*/0, leaf_collector));
 
     ASSERT_NE(result_db.get(), db.get());
     EXPECT_THAT(result_db, DataBagEqual(*expected_db));
@@ -3447,193 +3427,6 @@ TEST_P(ExtractTest, InvalidPrimitiveTypeInSlice) {
                "while the actual content has type INT32"));
 }
 
-TEST_P(ExtractTest, CastPrimitiveType) {
-  auto db = DataBagImpl::CreateEmptyDatabag();
-  auto obj_ids = AllocateEmptyObjects(2);
-  auto a0 = obj_ids[0];
-  auto schema = AllocateSchema();
-
-  TriplesT schema_triples = {{schema, {{"x", DataItem(schema::kInt32)}}}};
-  TriplesT data_triples = {{a0, {{"x", DataItem(1.1)}}}};
-  SetDataTriples(*db, data_triples);
-  SetSchemaTriples(*db, schema_triples);
-  auto result_db = DataBagImpl::CreateEmptyDatabag();
-  ASSERT_OK(ExtractOp(result_db.get())(
-      a0, schema, *GetMainDb(db), {GetFallbackDb(db).get()}, nullptr, {},
-      /*max_depth=*/-1, /*casting_callback=*/CastSliceTo));
-
-  auto expected_db = DataBagImpl::CreateEmptyDatabag();
-  TriplesT expected_data_triples = {{a0, {{"x", DataItem(1)}}}};
-  SetDataTriples(*expected_db, expected_data_triples);
-  SetSchemaTriples(*expected_db, schema_triples);
-  EXPECT_THAT(result_db, DataBagEqual(*expected_db));
-}
-
-TEST_P(ExtractTest, CastPrimitiveTypeSchemaBag) {
-  auto db = DataBagImpl::CreateEmptyDatabag();
-  auto schema_db = DataBagImpl::CreateEmptyDatabag();
-  auto obj_ids = AllocateEmptyObjects(2);
-  auto a0 = obj_ids[0];
-  auto schema = AllocateSchema();
-
-  TriplesT schema_triples = {{schema, {{"x", DataItem(schema::kFloat32)}}}};
-  TriplesT schema_db_triples = {{schema, {{"x", DataItem(schema::kInt32)}}}};
-  TriplesT data_triples = {{a0, {{"x", DataItem(2.3)}}}};
-  SetDataTriples(*db, data_triples);
-  SetSchemaTriples(*db, schema_triples);
-  SetSchemaTriples(*schema_db, schema_db_triples);
-  auto result_db = DataBagImpl::CreateEmptyDatabag();
-  ASSERT_OK(ExtractOp(result_db.get())(
-      a0, schema, *GetMainDb(db), {GetFallbackDb(db).get()},
-      &*GetMainDb(schema_db), {GetFallbackDb(schema_db).get()},
-      /*max_depth=*/-1, /*casting_callback=*/CastSliceTo));
-
-  auto expected_db = DataBagImpl::CreateEmptyDatabag();
-  TriplesT expected_data_triples = {{a0, {{"x", DataItem(2)}}}};
-  SetDataTriples(*expected_db, expected_data_triples);
-  SetSchemaTriples(*expected_db, schema_db_triples);
-  EXPECT_THAT(result_db, DataBagEqual(*expected_db));
-}
-
-TEST_P(ExtractTest, CastUpPrimitiveType) {
-  auto db = DataBagImpl::CreateEmptyDatabag();
-  auto obj_ids = AllocateEmptyObjects(2);
-  auto a0 = obj_ids[0];
-  auto schema = AllocateSchema();
-
-  TriplesT schema_triples = {{schema, {{"x", DataItem(schema::kFloat32)}}}};
-  TriplesT data_triples = {{a0, {{"x", DataItem(1)}}}};
-  SetDataTriples(*db, data_triples);
-  SetSchemaTriples(*db, schema_triples);
-  auto result_db = DataBagImpl::CreateEmptyDatabag();
-  ASSERT_OK(ExtractOp(result_db.get())(
-      a0, schema, *GetMainDb(db), {GetFallbackDb(db).get()}, nullptr, {},
-      /*max_depth=*/-1, /*casting_callback=*/CastSliceTo));
-
-  auto expected_db = DataBagImpl::CreateEmptyDatabag();
-  TriplesT expected_data_triples = {{a0, {{"x", DataItem(1.0f)}}}};
-  SetDataTriples(*expected_db, expected_data_triples);
-  SetSchemaTriples(*expected_db, schema_triples);
-  ASSERT_OK_AND_ASSIGN(auto result_x, result_db->GetAttr(a0, "x", {}));
-  EXPECT_TRUE(result_x.holds_value<float>());
-  EXPECT_THAT(result_db, DataBagEqual(*expected_db));
-}
-
-TEST_P(ExtractTest, CastToStringPrimitiveType) {
-  auto db = DataBagImpl::CreateEmptyDatabag();
-  auto obj_ids = AllocateEmptyObjects(2);
-  auto a0 = obj_ids[0];
-  auto schema = AllocateSchema();
-
-  TriplesT schema_triples = {{schema, {{"x", DataItem(schema::kString)}}}};
-  TriplesT data_triples = {{a0, {{"x", DataItem(1.1)}}}};
-  SetDataTriples(*db, data_triples);
-  SetSchemaTriples(*db, schema_triples);
-  auto result_db = DataBagImpl::CreateEmptyDatabag();
-  ASSERT_OK(ExtractOp(result_db.get())(a0, schema, *GetMainDb(db),
-                                       {GetFallbackDb(db).get()}, nullptr, {},
-                                       /*max_depth=*/-1,
-                                       /*casting_callback=*/CastSliceTo));
-
-  auto expected_db = DataBagImpl::CreateEmptyDatabag();
-  TriplesT expected_data_triples = {
-      {a0, {{"x", DataItem(arolla::Text("1.1"))}}}};
-  SetDataTriples(*expected_db, expected_data_triples);
-  SetSchemaTriples(*expected_db, schema_triples);
-  EXPECT_THAT(result_db, DataBagEqual(*expected_db));
-}
-
-TEST_P(ExtractTest, CastErrorPrimitiveType) {
-  auto db = DataBagImpl::CreateEmptyDatabag();
-  auto obj_ids = AllocateEmptyObjects(2);
-  auto a0 = obj_ids[0];
-  auto schema = AllocateSchema();
-
-  TriplesT schema_triples = {{schema, {{"x", DataItem(schema::kInt32)}}}};
-  TriplesT data_triples = {{a0, {{"x", DataItem("foo")}}}};
-  SetDataTriples(*db, data_triples);
-  SetSchemaTriples(*db, schema_triples);
-  auto result_db = DataBagImpl::CreateEmptyDatabag();
-  ASSERT_THAT(ExtractOp(result_db.get())(a0, schema, *GetMainDb(db),
-                                         {GetFallbackDb(db).get()}, nullptr, {},
-                                         /*max_depth=*/-1,
-                                         /*casting_callback=*/CastSliceTo),
-              StatusIs(absl::StatusCode::kInvalidArgument,
-                       "unable to parse INT32: 'foo'"));
-}
-
-TEST_P(ExtractTest, CastErrorToPrimitive) {
-  auto db = DataBagImpl::CreateEmptyDatabag();
-  auto obj_ids = AllocateEmptyObjects(2);
-  auto a0 = obj_ids[0];
-  auto schema = AllocateSchema();
-
-  TriplesT schema_triples = {{schema, {{"x", DataItem(schema::kInt32)}}}};
-  TriplesT data_triples = {{a0, {{"x", DataItem("foo")}}}};
-  SetDataTriples(*db, data_triples);
-  SetSchemaTriples(*db, schema_triples);
-  auto result_db = DataBagImpl::CreateEmptyDatabag();
-  ASSERT_THAT(
-      ExtractOp(result_db.get())(a0, DataItem(schema::kFloat32), *GetMainDb(db),
-                                 {GetFallbackDb(db).get()}, nullptr, {},
-                                 /*max_depth=*/-1,
-                                 /*casting_callback=*/CastSliceTo),
-      StatusIs(absl::StatusCode::kInvalidArgument,
-               "Only casting to struct schema is supported by ExtractOp."));
-}
-
-TEST_P(ExtractTest, CastObjectToObject) {
-  auto db = DataBagImpl::CreateEmptyDatabag();
-  auto obj_ids = AllocateEmptyObjects(2);
-  auto a0 = obj_ids[0];
-  auto a1 = obj_ids[1];
-  auto schema = AllocateSchema();
-
-  TriplesT schema_triples = {{schema, {{"x", DataItem(schema::kObject)}}}};
-  TriplesT data_triples = {
-      {a0, {{"x", a1}}},
-      {a1, {{schema::kSchemaAttr, schema}, {"x", DataItem(1)}}}};
-  SetDataTriples(*db, data_triples);
-  SetSchemaTriples(*db, schema_triples);
-  auto result_db = DataBagImpl::CreateEmptyDatabag();
-  ASSERT_OK(ExtractOp(result_db.get())(a0, schema, *GetMainDb(db),
-                                       {GetFallbackDb(db).get()}, nullptr, {},
-                                       /*max_depth=*/-1,
-                                       /*casting_callback=*/CastSliceTo));
-  auto expected_db = DataBagImpl::CreateEmptyDatabag();
-  SetDataTriples(*expected_db, data_triples);
-  SetSchemaTriples(*expected_db, schema_triples);
-  EXPECT_THAT(result_db, DataBagEqual(*expected_db));
-}
-
-TEST_P(ExtractTest, CastObjectToEntity) {
-  auto db = DataBagImpl::CreateEmptyDatabag();
-  auto schema_db = DataBagImpl::CreateEmptyDatabag();
-  auto obj_ids = AllocateEmptyObjects(2);
-  auto a0 = obj_ids[0];
-  auto schema = AllocateSchema();
-  auto entity_schema = AllocateSchema();
-
-  TriplesT schema_triples = {
-      {entity_schema, {{"x", DataItem(schema::kString)}}}};
-  TriplesT data_triples = {{a0,
-                            {{schema::kSchemaAttr, entity_schema},
-                             {"x", DataItem(arolla::Text("foo"))}}}};
-  SetDataTriples(*db, data_triples);
-  SetSchemaTriples(*schema_db, schema_triples);
-  auto result_db = DataBagImpl::CreateEmptyDatabag();
-  ASSERT_OK(ExtractOp(result_db.get())(
-      a0, DataItem(entity_schema), *GetMainDb(db), {GetFallbackDb(db).get()},
-      &*GetMainDb(schema_db), {GetFallbackDb(schema_db).get()},
-      /*max_depth=*/-1, /*casting_callback=*/CastSliceTo));
-  auto expected_db = DataBagImpl::CreateEmptyDatabag();
-  TriplesT expected_data_triples = {
-      {a0, {{"x", DataItem(arolla::Text("foo"))}}}};
-  SetDataTriples(*expected_db, expected_data_triples);
-  SetSchemaTriples(*expected_db, schema_triples);
-  EXPECT_THAT(result_db, DataBagEqual(*expected_db));
-}
-
 TEST_P(ExtractTest, InvalidPrimitiveTypeInList) {
   auto db = DataBagImpl::CreateEmptyDatabag();
   auto lists = AllocateEmptyLists(3);
@@ -3658,36 +3451,6 @@ TEST_P(ExtractTest, InvalidPrimitiveTypeInList) {
                "during extract/clone, while processing the list items, "
                "got a slice with primitive type INT32 "
                "while the actual content has type INT64"));
-}
-
-TEST_P(ExtractTest, CastPrimitiveTypeInList) {
-  auto db = DataBagImpl::CreateEmptyDatabag();
-  auto lists = AllocateEmptyLists(3);
-  auto values =
-      DataSliceImpl::Create(CreateDenseArray<int64_t>({1, 2, 3, 4, 5, 6, 7}));
-  auto edge = test::EdgeFromSplitPoints({0, 3, 5, 7});
-  ASSERT_OK(db->ExtendLists(lists, values, edge));
-  auto list_schema = AllocateSchema();
-  TriplesT schema_triples = {
-      {list_schema,
-       {{schema::kListItemsSchemaAttr, DataItem(schema::kFloat32)}}}};
-  SetSchemaTriples(*db, schema_triples);
-  SetSchemaTriples(*db, GenSchemaTriplesFoTests());
-  SetDataTriples(*db, GenDataTriplesForTest());
-  auto itemid = AllocateEmptyLists(3);
-
-  auto result_db = DataBagImpl::CreateEmptyDatabag();
-  ASSERT_OK(ExtractOp(result_db.get())(lists, list_schema, *GetMainDb(db),
-                                       {GetFallbackDb(db).get()}, nullptr, {},
-                                       /*max_depth=*/-1,
-                                       /*casting_callback=*/CastSliceTo));
-
-  auto expected_db = DataBagImpl::CreateEmptyDatabag();
-  auto expected_values = DataSliceImpl::Create(
-      CreateDenseArray<float>({1., 2., 3., 4., 5., 6., 7.}));
-  ASSERT_OK(expected_db->ExtendLists(lists, expected_values, edge));
-  SetSchemaTriples(*expected_db, schema_triples);
-  EXPECT_THAT(result_db, DataBagEqual(*expected_db));
 }
 
 TEST_P(ExtractTest, InvalidPrimitiveTypeInDictKeys) {
@@ -3720,41 +3483,6 @@ TEST_P(ExtractTest, InvalidPrimitiveTypeInDictKeys) {
                "while the actual content has type INT64"));
 }
 
-TEST_P(ExtractTest, CastPrimitiveTypeInDictKeys) {
-  auto db = DataBagImpl::CreateEmptyDatabag();
-  auto dicts = AllocateEmptyDicts(3);
-  auto dicts_expanded = DataSliceImpl::Create(CreateDenseArray<DataItem>(
-      {dicts[0], dicts[0], dicts[0], dicts[1], dicts[1], dicts[2], dicts[2]}));
-  auto keys =
-      DataSliceImpl::Create(CreateDenseArray<int64_t>({1, 2, 3, 1, 5, 3, 7}));
-  auto values =
-      DataSliceImpl::Create(CreateDenseArray<float>({1, 2, 3, 4, 5, 6, 7}));
-  ASSERT_OK(db->SetInDict(dicts_expanded, keys, values));
-  auto dict_schema = AllocateSchema();
-  TriplesT schema_triples = {
-      {dict_schema,
-       {{schema::kDictKeysSchemaAttr, DataItem(schema::kString)},
-        {schema::kDictValuesSchemaAttr, DataItem(schema::kFloat32)}}}};
-  SetSchemaTriples(*db, schema_triples);
-  SetSchemaTriples(*db, GenSchemaTriplesFoTests());
-  SetDataTriples(*db, GenDataTriplesForTest());
-  auto itemid = AllocateEmptyDicts(3);
-
-  auto result_db = DataBagImpl::CreateEmptyDatabag();
-  ASSERT_OK(ExtractOp(result_db.get())(dicts, dict_schema, *GetMainDb(db),
-                                       {GetFallbackDb(db).get()}, nullptr, {},
-                                       /*max_depth=*/-1,
-                                       /*casting_callback=*/CastSliceTo));
-  auto expected_db = DataBagImpl::CreateEmptyDatabag();
-  auto expected_keys = DataSliceImpl::Create(CreateDenseArray<arolla::Text>(
-      {arolla::Text("1"), arolla::Text("2"), arolla::Text("3"),
-       arolla::Text("1"), arolla::Text("5"), arolla::Text("3"),
-       arolla::Text("7")}));
-  ASSERT_OK(expected_db->SetInDict(dicts_expanded, expected_keys, values));
-  SetSchemaTriples(*expected_db, schema_triples);
-  EXPECT_THAT(result_db, DataBagEqual(*expected_db));
-}
-
 TEST_P(ExtractTest, InvalidPrimitiveTypeInDictValues) {
   auto db = DataBagImpl::CreateEmptyDatabag();
   auto dicts = AllocateEmptyDicts(3);
@@ -3783,41 +3511,6 @@ TEST_P(ExtractTest, InvalidPrimitiveTypeInDictValues) {
                "during extract/clone, while processing the dict values, "
                "got a slice with primitive type STRING "
                "while the actual content has type FLOAT32"));
-}
-
-TEST_P(ExtractTest, CastPrimitiveTypeInDictValues) {
-  auto db = DataBagImpl::CreateEmptyDatabag();
-  auto dicts = AllocateEmptyDicts(3);
-  auto dicts_expanded = DataSliceImpl::Create(CreateDenseArray<DataItem>(
-      {dicts[0], dicts[0], dicts[0], dicts[1], dicts[1], dicts[2], dicts[2]}));
-  auto keys =
-      DataSliceImpl::Create(CreateDenseArray<int64_t>({1, 2, 3, 1, 5, 3, 7}));
-  auto values =
-      DataSliceImpl::Create(CreateDenseArray<float>({1, 2, 3, 4, 5, 6, 7}));
-  ASSERT_OK(db->SetInDict(dicts_expanded, keys, values));
-  auto dict_schema = AllocateSchema();
-  TriplesT schema_triples = {
-      {dict_schema,
-       {{schema::kDictKeysSchemaAttr, DataItem(schema::kInt64)},
-        {schema::kDictValuesSchemaAttr, DataItem(schema::kString)}}}};
-  SetSchemaTriples(*db, schema_triples);
-  SetSchemaTriples(*db, GenSchemaTriplesFoTests());
-  SetDataTriples(*db, GenDataTriplesForTest());
-  auto itemid = AllocateEmptyDicts(3);
-
-  auto result_db = DataBagImpl::CreateEmptyDatabag();
-  ASSERT_OK(ExtractOp(result_db.get())(dicts, dict_schema, *GetMainDb(db),
-                                       {GetFallbackDb(db).get()}, nullptr, {},
-                                       /*max_depth=*/-1,
-                                       /*casting_callback=*/CastSliceTo));
-  auto expected_db = DataBagImpl::CreateEmptyDatabag();
-  auto expected_values = DataSliceImpl::Create(CreateDenseArray<arolla::Text>(
-      {arolla::Text("1"), arolla::Text("2"), arolla::Text("3"),
-       arolla::Text("4"), arolla::Text("5"), arolla::Text("6"),
-       arolla::Text("7")}));
-  ASSERT_OK(expected_db->SetInDict(dicts_expanded, keys, expected_values));
-  SetSchemaTriples(*expected_db, schema_triples);
-  EXPECT_THAT(result_db, DataBagEqual(*expected_db));
 }
 
 }  // namespace

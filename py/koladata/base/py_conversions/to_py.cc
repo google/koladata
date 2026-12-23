@@ -944,8 +944,7 @@ PyObject* absl_nullable ToPyImpl(
   };
   ASSIGN_OR_RETURN(const DataSlice extracted_ds,
                    koladata::extract_utils_internal::ExtractWithSchema(
-                       ds, ds.GetSchema(), max_depth,
-                       /*casting_callback=*/std::nullopt, leaf_callback),
+                       ds, ds.GetSchema(), max_depth, leaf_callback),
                    arolla::python::SetPyErrFromStatus(_));
   return ToPyImplInternal(extracted_ds, ds.GetBag(), include_missing_attrs,
                           objects_not_to_convert, output_class, dict_factory,
