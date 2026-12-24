@@ -902,7 +902,12 @@ class DataBagManager:
   def _read_bag_from_file(self, bag_name: str) -> kd.types.DataBag:
     """Returns a bag read from file."""
     bag_filepath = self._get_bag_filepath(bag_name)
-    bag = kd.s11n.load(bag_filepath, fs=self._fs)
+    with self._fs.open(bag_filepath, 'rb') as f:
+      bag = kd.s11n.safer_loads(cast(bytes, f.read()))
+    if not isinstance(bag, kd.types.DataBag):
+      raise ValueError(
+          f'expected a DataBag in {bag_filepath!r}, got {type(bag).__name__}'
+      )
     return bag
 
   def _get_bag_filepath_from_filename(self, bag_filename: str) -> str:

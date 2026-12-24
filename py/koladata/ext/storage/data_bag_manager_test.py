@@ -21,6 +21,7 @@ import threading
 from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
+from arolla import arolla
 from koladata import kd
 from koladata.ext.storage import data_bag_manager as dbm
 from koladata.ext.storage import data_bag_manager_metadata_pb2 as metadata_pb2
@@ -1623,6 +1624,45 @@ class DataBagManagerTest(parameterized.TestCase):
     )
     reopened = DataBagManager.create_from_dir(persistence_dir)
     self.assert_equivalent_bags(reopened.get_minimal_bag({'bag0'}), bag_v2)
+
+  def test_read_bag_rejects_py_object_codec(self):
+    persistence_dir = self.create_tempdir().full_path
+    manager = DataBagManager.create_new(persistence_dir)
+    manager.add_bags([
+        BagToAdd('bag0', kd.new(a=1).get_bag(), dependencies=()),
+    ])
+    bag_filepath = manager._get_bag_filepath('bag0')
+    payload = arolla.s11n.riegeli_dumps(
+        arolla.types.PyObject(123, codec=arolla.s11n.PICKLE_PY_OBJECT_CODEC)
+    )
+    with open(bag_filepath, 'wb') as f:
+      f.write(payload)
+
+    global_cache_lib.get_global_cache().clear()
+    reopened = DataBagManager.create_from_dir(persistence_dir)
+    with self.assertRaisesRegex(
+        ValueError,
+        re.escape(
+            '[FAILED_PRECONDITION] codec'
+            " 'arolla.python.PyObjectV1Proto.extension' is not allowed"
+        ),
+    ):
+      reopened.get_minimal_bag({'bag0'})
+
+  def test_read_bag_rejects_non_databag_payload(self):
+    persistence_dir = self.create_tempdir().full_path
+    manager = DataBagManager.create_new(persistence_dir)
+    manager.add_bags([
+        BagToAdd('bag0', kd.new(a=1).get_bag(), dependencies=()),
+    ])
+    bag_filepath = manager._get_bag_filepath('bag0')
+    with open(bag_filepath, 'wb') as f:
+      f.write(kd.s11n.dumps(kd.slice([1, 2, 3])))
+
+    global_cache_lib.get_global_cache().clear()
+    reopened = DataBagManager.create_from_dir(persistence_dir)
+    with self.assertRaisesRegex(ValueError, 'expected a DataBag'):
+      reopened.get_minimal_bag({'bag0'})
 
 
 if __name__ == '__main__':
