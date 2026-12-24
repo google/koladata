@@ -13,6 +13,9 @@
 # limitations under the License.
 
 import inspect
+import sys
+from unittest import mock
+
 from absl.testing import absltest
 import IPython
 from koladata.ext import vis
@@ -30,7 +33,18 @@ class VisTest(absltest.TestCase):
 
   def setUp(self):
     super().setUp()
+    vis._ipython.cache_clear()
+    self.addCleanup(vis._ipython.cache_clear)
     IPython.start_ipython()
+
+  def test_ipython_unavailable(self):
+    vis.unregister_formatters()
+    vis._ipython.cache_clear()
+    with mock.patch.dict(sys.modules, {'IPython': None}):
+      with self.assertRaisesRegex(
+          ImportError, 'Koda visualization extensions require IPython.'
+      ):
+        vis.register_formatters()
 
   def test_can_load_koda_js_binary(self):
     self.assertIn('kd-multi-dim-table', vis._load_koda_visualization_library())

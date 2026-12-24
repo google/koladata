@@ -23,17 +23,30 @@ import json as _json
 import os.path as _os_path
 import sys as _sys
 import textwrap as _textwrap
-from typing import Any as _Any, Callable as _Callable
+from typing import Any as _Any, Callable as _Callable, TYPE_CHECKING as _TYPE_CHECKING
 import uuid as _uuid
 
 from arolla import arolla as _arolla
-import IPython as _IPython
-from IPython.core import interactiveshell as _interactiveshell
 from koladata import kd as _kd
+
+if _TYPE_CHECKING:
+  from IPython.core import interactiveshell as _interactiveshell  # pylint: disable=g-import-not-at-top
 
 _COLAB_REQUIRED_MSG = (
     'Koda visualization extensions are only supported in Colab.'
 )
+_IPYTHON_REQUIRED_MSG = 'Koda visualization extensions require IPython.'
+
+
+@_functools.cache
+def _ipython():
+  try:
+    # pylint: disable=g-import-not-at-top
+    import IPython
+    # pylint: enable=g-import-not-at-top
+  except ImportError as e:
+    raise ImportError(_IPYTHON_REQUIRED_MSG) from e
+  return IPython
 
 
 @_functools.cache
@@ -41,7 +54,7 @@ def _colab_frontend():
   return None
 
 
-def _get_cell_id(info: _interactiveshell.ExecutionInfo) -> str:
+def _get_cell_id(info: '_interactiveshell.ExecutionInfo') -> str:
   if info.cell_id is not None:
     return info.cell_id
   # Note that the current version of IPython does not support cell_id yet,
@@ -1122,11 +1135,11 @@ class _Watcher:
   event listeners of the previous execution when the cell is executed again.
   """
 
-  def __init__(self, shell: _interactiveshell.InteractiveShell):
+  def __init__(self, shell: '_interactiveshell.InteractiveShell'):
     self._cell_id_to_state = {}
     self._shell = shell
 
-  def post_run_cell(self, exec_result: _interactiveshell.ExecutionResult):
+  def post_run_cell(self, exec_result: '_interactiveshell.ExecutionResult'):
     if isinstance(exec_result.result, _kd.types.DataSlice):
       state = visualize_slice(exec_result.result)
       cell_id = _get_cell_id(exec_result.info)
@@ -1148,7 +1161,7 @@ _OLD_FORMATTER = None
 
 
 def _set_ds_formatter(formatter: _Callable[[...], _Any]):
-  shell = _IPython.get_ipython()
+  shell = _ipython().get_ipython()
   if not shell:
     raise RuntimeError('IPython shell not initialized.')
   # Note that `for_type` does not modify the registered formatter if the
@@ -1175,7 +1188,7 @@ def register_formatters() -> bool:
   _OLD_FORMATTER = _set_ds_formatter(lambda *args: '')
 
   # Register a new post_run_cell back.
-  shell = _IPython.get_ipython()
+  shell = _ipython().get_ipython()
   _WATCHER = _Watcher(shell)
   shell.events.register('post_run_cell', _WATCHER.post_run_cell)
   return True
@@ -1192,7 +1205,7 @@ def unregister_formatters() -> bool:
     return False
 
   # Restore the old formatter after popping any existing one.
-  shell = _IPython.get_ipython()
+  shell = _ipython().get_ipython()
   _set_ds_formatter(_OLD_FORMATTER)
 
   # Remove any post_run_cell back from this module.

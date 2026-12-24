@@ -223,7 +223,6 @@ py_library(
     visibility = ["//visibility:public"],
     deps = [
         "//py:python_path",
-        requirement("ipython"),
         "//py/koladata:kd",
         "@com_google_arolla//py/arolla",
         "@rules_python//python/runfiles",
