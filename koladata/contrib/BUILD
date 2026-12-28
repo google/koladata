@@ -24,6 +24,7 @@ licenses(["notice"])
 cc_library(
     name = "operators",
     srcs = ["operators.cc"],
+    copts = ["-fvisibility-inlines-hidden"],
     visibility = ["//visibility:public"],
     deps = [
         ":cascade",

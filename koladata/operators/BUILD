@@ -73,6 +73,7 @@ cc_library(
 cc_library(
     name = "operators",
     srcs = ["operators.cc"],
+    copts = ["-fvisibility-inlines-hidden"],
     deps = operator_list + [
         ":json",
         ":json_stream",
@@ -157,6 +158,7 @@ cc_library(
         "unary_op.h",
         "utils.h",
     ],
+    copts = ["-fvisibility-inlines-hidden"],
     deps = [
         "//koladata:alloc_utils",
         "//koladata:arolla_utils",

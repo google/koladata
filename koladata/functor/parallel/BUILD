@@ -775,6 +775,7 @@ cc_library(
 cc_library(
     name = "operators",
     srcs = ["operators.cc"],
+    copts = ["-fvisibility-inlines-hidden"],
     deps = [
         ":async_eval_operator",
         ":create_transform_config",

@@ -45,6 +45,7 @@ cc_library(
 cc_library(
     name = "operators",
     srcs = ["operators.cc"],
+    copts = ["-fvisibility-inlines-hidden"],
     deps = [
         ":iterable_qtype",
         ":reduce_operators",
