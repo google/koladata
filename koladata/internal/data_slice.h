@@ -127,7 +127,7 @@ class DataSliceImpl {
   static absl::StatusOr<DataSliceImpl> Create(arolla::TypedRef values);
 
   // Return the subslice [offset, offset+size).
-  // Requirement: size > 0 && offset >= 0 && offset + size <= this->size().
+  // Requirement: size >= 0 && offset >= 0 && offset + size <= this->size().
   DataSliceImpl SubSlice(int64_t offset, int64_t size) const;
 
   // Returns a copy of this slice with all UNSET replaced with REMOVED.

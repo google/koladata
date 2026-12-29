@@ -1039,6 +1039,14 @@ TEST(DataSliceImpl, FingerprintTest) {
             arolla::FingerprintHasher("salt").Combine(ds_15).Finish());
   EXPECT_EQ(arolla::FingerprintHasher("salt").Combine(ds_14).Finish(),
             arolla::FingerprintHasher("salt").Combine(ds_16).Finish());
+
+  // Single-type subslice of a mixed-type slice matches a standalone slice.
+  auto mixed =
+      DataSliceImpl::Create(CreateDenseArray<int>({0, std::nullopt}),
+                            CreateDenseArray<float>({std::nullopt, 0.0f}));
+  EXPECT_EQ(
+      arolla::FingerprintHasher("salt").Combine(mixed.SubSlice(0, 1)).Finish(),
+      arolla::FingerprintHasher("salt").Combine(ds_12).Finish());
 }
 
 TEST(DataSliceImpl, AbslStringify) {
@@ -1473,6 +1481,37 @@ TEST(DataSliceImpl, SubSlice) {
     EXPECT_THAT(ss.allocation_ids(), ElementsAre(alloc_id0, alloc_id1));
     EXPECT_THAT(ss, ElementsAre(alloc_id0.ObjectByOffset(0),
                                 alloc_id1.ObjectByOffset(1)));
+  }
+
+  // Zero-size and full-range subslices
+  {
+    auto single = DataSliceImpl::Create(CreateDenseArray<int>({1, 2, 3}));
+    for (const DataSliceImpl& ss :
+         {single.SubSlice(0, 0), single.SubSlice(3, 0),
+          DataSliceImpl().SubSlice(0, 0)}) {
+      EXPECT_EQ(ss.size(), 0);
+      EXPECT_TRUE(ss.is_empty_and_unknown());
+    }
+    EXPECT_EQ(
+        DataSliceImplTestFriend::GetInternalPointer(single.SubSlice(0, 3)),
+        DataSliceImplTestFriend::GetInternalPointer(single));
+  }
+
+  // Pruning allocation_ids when parent holds many big allocations
+  {
+    std::vector<ObjectId> objs;
+    std::vector<AllocationId> alloc_ids;
+    for (int i = 0; i < 10; ++i) {
+      AllocationId alloc = Allocate(4);
+      alloc_ids.push_back(alloc);
+      objs.push_back(alloc.ObjectByOffset(0));
+    }
+    DataSliceImpl ds = DataSliceImpl::CreateObjectsDataSlice(
+        arolla::CreateFullDenseArray<ObjectId>(objs),
+        AllocationIdSet(alloc_ids));
+    DataSliceImpl ss = ds.SubSlice(3, 1);
+    EXPECT_THAT(ss.allocation_ids(), ElementsAre(alloc_ids[3]));
+    EXPECT_THAT(ss, ElementsAre(objs[3]));
   }
 }
 

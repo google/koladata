@@ -210,21 +210,35 @@ absl::StatusOr<DataSliceImpl> DataSliceImpl::Create(arolla::TypedRef values) {
 }
 
 DataSliceImpl DataSliceImpl::SubSlice(int64_t offset, int64_t size) const {
-  DCHECK_GT(size, 0);
+  DCHECK_GE(size, 0);
   DCHECK_GE(offset, 0);
   DCHECK_LE(offset + size, internal_->size);
+  if (size == 0) {
+    return DataSliceImpl();
+  }
+  if (offset == 0 && static_cast<size_t>(size) == internal_->size) {
+    return *this;
+  }
   auto impl = arolla::RefcountPtr<Internal>::Make();
   impl->size = size;
   impl->dtype = internal_->dtype;
-  impl->allocation_ids = internal_->allocation_ids;
+  const bool rebuild_alloc_ids =
+      internal_->allocation_ids.size() > 8 &&
+      internal_->allocation_ids.size() > static_cast<size_t>(size);
+  if (!rebuild_alloc_ids) {
+    impl->allocation_ids = internal_->allocation_ids;
+  }
   if (has_types_buffer()) {
     impl->types_buffer.types = internal_->types_buffer.types;
     auto tb_it = internal_->types_buffer.id_to_typeidx.begin() + offset;
     impl->types_buffer.id_to_typeidx.assign(tb_it, tb_it + size);
   }
   VisitValues([&]<typename T>(const arolla::DenseArray<T>& array) {
-    impl->values.emplace_back(
-        array.Slice(offset, size).ForceNoBitmapBitOffset());
+    auto sliced = array.Slice(offset, size).ForceNoBitmapBitOffset();
+    if (rebuild_alloc_ids) {
+      AddAllocIds(*impl, sliced);
+    }
+    impl->values.emplace_back(std::move(sliced));
   });
   return DataSliceImpl(std::move(impl));
 }
@@ -442,18 +456,20 @@ void DataSliceImpl::ArollaFingerprint(arolla::FingerprintHasher* hasher) const {
   }
   // allocation_ids is also not needed as it is a redundant information on what
   // is present in one of the value arrays (i.e. array of ObjectIds).
-  auto combine = [&](const auto& value) {
-    std::visit([&](const auto& array) {
-      if (!array.empty()) {
-        using T = typename std::decay_t<decltype(array)>::base_type;
-        hasher->Combine(array);
-        hasher->Combine(GetQType<T>());
-      }
-    }, value);
+  auto combine = [&](const auto& value, bool skip_all_missing) {
+    std::visit(
+        [&](const auto& array) {
+          if (!skip_all_missing || !array.IsAllMissing()) {
+            using T = typename std::decay_t<decltype(array)>::base_type;
+            hasher->Combine(array);
+            hasher->Combine(GetQType<T>());
+          }
+        },
+        value);
   };
 
   if (internal_->values.size() == 1) {
-    combine(internal_->values[0]);
+    combine(internal_->values[0], /*skip_all_missing=*/false);
     return;
   }
 
@@ -463,7 +479,7 @@ void DataSliceImpl::ArollaFingerprint(arolla::FingerprintHasher* hasher) const {
   std::sort(values_copy.begin(), values_copy.end(),
             [](const auto& l, const auto& r) { return l.index() < r.index(); });
   for (const auto& val : values_copy) {
-    combine(val);
+    combine(val, /*skip_all_missing=*/true);
   }
 }
 

@@ -199,6 +199,40 @@ class DataBagS11NTest(codec_test_case.S11nCodecTestCase):
         lists.with_bag(db2.freeze()).enriched(fb).to_py(), [[1], [], [5]]
     )
 
+  def test_multi_list_allocation_variants(self):
+    db = kd.mutable_bag()
+    schema = db.new_schema(x=kd.INT32)
+    e1 = db.new(x=kd.slice([1, 2, 3, 4]), schema=schema)
+    e2 = db.new(x=kd.slice([5, 6, 7, 8]), schema=schema)
+    for lists in [
+        kd.implode(kd.slice([['hello', 'world'], [], [None, None], ['x']])),
+        kd.implode(
+            kd.slice([[1, 'a', None], [], [2.5], [None, None]], kd.OBJECT)
+        ),
+        db.implode(
+            kd.slice([[e1.S[0], e2.S[1]], [], [None, None], [e2.S[3], e1.S[2]]])
+        ),
+    ]:
+      kd.testing.assert_equivalent(kd.loads(kd.dumps(lists)), lists)
+
+  def test_all_missing_list_does_not_corrupt_removed_schema_attr(self):
+    list_db = kd.list([None] * 4).get_bag()
+    objs = kd.obj(a=kd.slice([1, 2, 3, 4]))
+    schemas, fb = objs.get_obj_schema(), objs.get_bag()
+    attr_db = kd.mutable_bag()
+    schemas.with_bag(attr_db).set_attr('a', kd.slice([None] * 4))
+
+    # Encode list_db first so the all-missing list precedes the removed schema
+    # attribute of the same length in the encoder deduplication table.
+    (_, attr_db2), _ = arolla.s11n.loads_many(
+        arolla.s11n.dumps_many([list_db, attr_db], [])
+    )
+    self.assertIsInstance(attr_db2, kd.types.DataBag)
+    self.assertEqual(
+        schemas.with_bag(attr_db2.freeze()).enriched(fb).maybe('a').to_py(),
+        [None] * 4,
+    )
+
   def test_obj_with_databag(self):
     v = kd.obj(x=kd.slice([1, 2, 3]), y=kd.slice([4, 5, 6]))
     data = arolla.s11n.dumps(v)

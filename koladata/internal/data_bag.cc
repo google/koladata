@@ -4310,6 +4310,14 @@ absl::StatusOr<DataBagContent::AttrContent> DataBagImpl::ExtractAttrContent(
   if (index.with_small_allocs) {
     content.items = ExtractSmallAllocAttrContent(attr_name);
   }
+  bool is_fully_frozen = true;
+  for (const DataBagImpl* db = this; db != nullptr;
+       db = db->parent_data_bag_.get()) {
+    if (!db->IsFrozen()) {
+      is_fully_frozen = false;
+      break;
+    }
+  }
   for (AllocationId alloc : index.allocations) {
     ConstDenseSourceArray dense_sources;
     ConstSparseSourceArray sparse_sources;
@@ -4333,6 +4341,10 @@ absl::StatusOr<DataBagContent::AttrContent> DataBagImpl::ExtractAttrContent(
           }
         }
       }
+    } else if (sparse_sources.empty()) {
+      DCHECK_EQ(dense_sources.size(), 1);
+      content.allocs.push_back(
+          {alloc, dense_sources[0]->GetAll(/*copy=*/!is_fully_frozen)});
     } else {
       auto objects = DataSliceImpl::ObjectsFromAllocation(alloc, size);
       ASSIGN_OR_RETURN(

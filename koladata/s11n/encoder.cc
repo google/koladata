@@ -62,7 +62,6 @@
 #include "koladata/internal/missing_value.h"
 #include "koladata/internal/non_deterministic_token.h"
 #include "koladata/internal/object_id.h"
-#include "koladata/internal/slice_builder.h"
 #include "koladata/internal/types.h"
 #include "koladata/internal/types_buffer.h"
 #include "koladata/iterables/iterable_qtype.h"
@@ -361,6 +360,7 @@ absl::Status EncodeLists(const internal::DataBagContent::ListsContent& lists,
   DCHECK_GT(splits.size(), 0);
   int64_t size = splits.size() - 1;
   DCHECK_EQ(lists.unset_lists.size(), size);
+  const internal::DataSliceImpl values = lists.values.UnsetToRemoved();
   for (int64_t i = 0; i < size; ++i) {
     if (lists.unset_lists[i]) {
       continue;
@@ -368,13 +368,10 @@ absl::Status EncodeLists(const internal::DataBagContent::ListsContent& lists,
     KodaV1Proto::ListProto* list_proto = db_proto.add_lists();
     EncodeObjectId(lists.alloc_id.ObjectByOffset(i),
                    list_proto->mutable_list_id());
-    internal::SliceBuilder bldr(splits[i + 1] - splits[i]);
-    for (int64_t j = 0; j < splits[i + 1] - splits[i]; ++j) {
-      bldr.InsertIfNotSetAndUpdateAllocIds(j, lists.values[j + splits[i]]);
-    }
+    int64_t start = splits[i];
     ASSIGN_OR_RETURN(auto values_index,
                      encoder.EncodeValue(arolla::TypedValue::FromValue(
-                         std::move(bldr).Build())));
+                         values.SubSlice(start, splits[i + 1] - start))));
     list_proto->set_values_subindex(value_proto.input_value_indices_size());
     value_proto.add_input_value_indices(values_index);
   }

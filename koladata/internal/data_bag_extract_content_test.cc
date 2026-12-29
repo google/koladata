@@ -15,6 +15,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <utility>
 #include <vector>
 
@@ -164,6 +165,46 @@ TEST(DataBagTest, ExtractDictRemovedValues) {
                   {d.keys[0], d.values[0]}, {d.keys[1], d.values[1]}}),
               UnorderedElementsAre(Pair(DataItem(1), DataItem()),
                                    Pair(DataItem(2), DataItem(3))));
+}
+
+TEST(DataBagTest, ExtractDenseAttrCopySemantics) {
+  auto initial = DataSliceImpl::Create(
+      {DataItem(1), DataItem(2), DataItem(3), DataItem(4)});
+  auto updated = DataSliceImpl::Create(
+      {DataItem(10), DataItem(20), DataItem(30), DataItem(40)});
+  auto objs = DataSliceImpl::AllocateEmptyObjects(4);
+
+  auto db = DataBagImpl::CreateEmptyDatabag();
+  ASSERT_OK(db->SetAttr(objs, "a", initial));
+  ASSERT_OK_AND_ASSIGN(auto unfrozen_content, db->ExtractContent());
+
+  auto fork = db->PartiallyPersistentFork();
+  fork->Freeze();
+  ASSERT_OK_AND_ASSIGN(auto fork_content, fork->ExtractContent());
+  fork.reset();
+
+  ASSERT_OK(db->SetAttr(objs, "a", updated));
+  EXPECT_THAT(unfrozen_content.attrs["a"].allocs[0].values,
+              ElementsAre(1, 2, 3, 4));
+  EXPECT_THAT(fork_content.attrs["a"].allocs[0].values,
+              ElementsAre(1, 2, 3, 4));
+
+  db->Freeze();
+  ASSERT_OK_AND_ASSIGN(auto frozen_1, db->ExtractContent());
+  ASSERT_OK_AND_ASSIGN(auto frozen_2, db->ExtractContent());
+  const auto& vals_1 = frozen_1.attrs["a"].allocs[0].values;
+  const auto& vals_2 = frozen_2.attrs["a"].allocs[0].values;
+  EXPECT_THAT(vals_1, ElementsAre(10, 20, 30, 40));
+  EXPECT_EQ(vals_1.values<int>().values.begin(),
+            vals_2.values<int>().values.begin());
+
+  auto ro_db = DataBagImpl::CreateEmptyDatabag();
+  ASSERT_OK(ro_db->CreateObjectsFromFields({"a"}, {std::cref(initial)}));
+  ASSERT_OK_AND_ASSIGN(auto ro_content, ro_db->ExtractContent());
+  const auto& ro_vals = ro_content.attrs["a"].allocs[0].values;
+  EXPECT_THAT(ro_vals, ElementsAre(1, 2, 3, 4));
+  EXPECT_EQ(ro_vals.values<int>().values.begin(),
+            initial.values<int>().values.begin());
 }
 
 }  // namespace
