@@ -1249,6 +1249,26 @@ class FromPyConverter {
                                std::optional<DataSlice>& result) {
     DCHECK(schema.IsEntitySchema());
 
+    // Short-circuit all-None inputs before inspecting schema attributes so
+    // recursive entity schemas do not recurse through child attributes when no
+    // entity is present.
+    bool all_none = true;
+    for (PyObject* py_obj : py_objects) {
+      if (!Py_IsNone(py_obj)) {
+        all_none = false;
+        break;
+      }
+    }
+    if (all_none) {
+      arolla::bitmap::AlmostFullBuilder bitmap_builder(py_objects.size());
+      for (size_t i = 0; i < py_objects.size(); ++i) {
+        bitmap_builder.AddMissed(i);
+      }
+      return CreateEntitiesFromAttrNamesAndValues(
+          {}, {}, std::move(cur_shape), std::move(bitmap_builder), schema,
+          std::move(itemid), cur_depth, executor, result);
+    }
+
     ASSIGN_OR_RETURN(
         DataSlice::AttrNamesSet attr_names,
         schema.GetAttrNames(DataSlice::OnAttrNamesMismatch::kIntersection));

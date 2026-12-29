@@ -2886,6 +2886,54 @@ assigned schema: ENTITY(a=FLOAT32)"""),
     with self.assertRaisesRegex(ValueError, 'recursive .* cannot be converted'):
       from_py(input_obj, schema=schema)
 
+  def test_none_with_recursive_entity_schema(self):
+    @dataclasses.dataclass
+    class BinaryTree:
+      value: int | None = None
+      left: Any = None
+      right: Any = None
+
+    tree_schema = kde.named_schema('BinaryTree').eval()
+    tree_schema = tree_schema.with_attrs(
+        value=schema_constants.INT32, left=tree_schema, right=tree_schema
+    )
+    none_tree = ds(None, schema=tree_schema)
+    none_trees = ds([None, None], schema=tree_schema)
+    expected_node = fns.new(value=1, left=None, right=None, schema=tree_schema)
+
+    none_res = from_py(None, schema=tree_schema)
+    testing.assert_equivalent(none_res, none_tree)
+    testing.assert_equivalent(none_res.get_schema(), tree_schema)
+    testing.assert_equivalent(
+        from_py([None, None], from_dim=1, schema=tree_schema),
+        none_trees,
+    )
+    for name, py_obj in (
+        ('dict', {'value': 1, 'left': None, 'right': None}),
+        ('dataclass', BinaryTree(value=1)),
+    ):
+      with self.subTest(name):
+        testing.assert_equivalent(
+            from_py(py_obj, schema=tree_schema),
+            expected_node,
+        )
+
+    testing.assert_equivalent(
+        from_py([None, BinaryTree(value=1)], from_dim=1, schema=tree_schema),
+        ds([None, expected_node]),
+    )
+    testing.assert_equivalent(
+        from_py(
+            [None, None],
+            from_dim=1,
+            schema=tree_schema,
+            itemid=kde.uuid(x=ds([1, 2])).eval(),
+        ),
+        none_trees,
+    )
+    with self.assertRaisesRegex(ValueError, '`itemid` expected ITEMID schema'):
+      from_py([None, None], from_dim=1, schema=tree_schema, itemid=ds([1, 2]))
+
   def test_no_recursion_detected(self):
     with self.subTest('list'):
       py_l = [1, 2, 3]
