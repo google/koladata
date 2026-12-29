@@ -27,6 +27,7 @@
 #include "absl/types/span.h"
 #include "koladata/data_bag.h"
 #include "koladata/data_slice.h"
+#include "koladata/proto/from_proto.h"
 
 namespace koladata::python {
 // Treats Python objects (potentially sparse) as proto Messages and converts
@@ -48,7 +49,7 @@ absl::StatusOr<DataSlice> FromProtoObjects(
     const absl_nonnull DataBagPtr& db, const std::vector<PyObject*>& py_objects,
     absl::Span<const absl::string_view> extensions,
     const std::optional<DataSlice>& itemid,
-    const std::optional<DataSlice>& schema);
+    const std::optional<DataSlice>& schema, FromProtoOptions options = {});
 }  // namespace koladata::python
 
 #endif  // KOLADATA_BASE_PY_PROTO_UTILS_H_

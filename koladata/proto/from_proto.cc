@@ -212,16 +212,6 @@ absl::StatusOr<std::optional<DataSlice>> GetMessageListItemsSchema(
   return GetChildAttrSchema(schema, schema::kListItemsSchemaAttr);
 }
 
-absl::StatusOr<std::optional<DataSlice>> GetPrimitiveListItemsSchema(
-    const std::optional<DataSlice>& schema) {
-  if (!schema.has_value() || schema->item() == schema::kObject) {
-    return std::nullopt;
-  }
-  ASSIGN_OR_RETURN(auto child_schema,
-                   schema->GetAttr(schema::kListItemsSchemaAttr));
-  return child_schema;
-}
-
 absl::StatusOr<DataSlice> CreateBareProtoUuSchema(
     const DataBagPtr& db, const Descriptor& message_descriptor) {
   return CreateUuSchema(
@@ -353,6 +343,46 @@ absl::StatusOr<DataSlice> CastToExplicitForProtoPrimitive(
   return CastToExplicit(slice, schema_item, {.validate_schema = false});
 }
 
+// Creates a primitive DataSlice from `impl` and `shape`, casting it according
+// to `parent_schema.<attr_name>` (or proto Koda field options if
+// `parent_schema` is unset).
+absl::StatusOr<DataSlice> MakeProtoPrimitiveSlice(
+    internal::DataSliceImpl impl, DataSlice::JaggedShape shape,
+    schema::DType dtype, const FieldDescriptor& field_descriptor,
+    const std::optional<DataSlice>& parent_schema, absl::string_view attr_name,
+    FromProtoOptions options) {
+  std::optional<internal::DataItem> target_schema;
+  if (parent_schema.has_value()) {
+    if (parent_schema->item() != schema::kObject) {
+      ASSIGN_OR_RETURN(DataSlice child_schema,
+                       parent_schema->GetAttr(attr_name));
+      target_schema = child_schema.item();
+    } else if (options.deep_object_schema) {
+      target_schema = internal::DataItem(schema::kObject);
+    }
+  } else {
+    ASSIGN_OR_RETURN(target_schema,
+                     SchemaItemFromPrimitiveFieldKodaOptions(field_descriptor));
+  }
+  if (target_schema == internal::DataItem(schema::kObject)) {
+    return DataSlice::Create(std::move(impl), std::move(shape),
+                             internal::DataItem(schema::kObject));
+  }
+  ASSIGN_OR_RETURN(DataSlice slice,
+                   DataSlice::Create(std::move(impl), std::move(shape),
+                                     internal::DataItem(dtype)));
+  if (target_schema.has_value()) {
+    // We could probably improve performance by using the correct backing
+    // DenseArray type based on `target_schema` instead of casting afterward,
+    // but that has a lot more cases to handle, and only has an effect if the
+    // user provides an explicit schema that disagrees with the proto field
+    // schemas, which should be rare.
+    return CastToExplicitForProtoPrimitive(std::move(slice),
+                                           std::move(*target_schema));
+  }
+  return slice;
+}
+
 absl::StatusOr<DataSlice> DefaultValueFromProtoPrimitiveField(
     const FieldDescriptor& field_descriptor) {
   DCHECK(field_descriptor.message_type() == nullptr);
@@ -400,7 +430,7 @@ absl::Status FromProtoMessageBreakRecursion(
     const absl_nonnull DataBagPtr& db, const Descriptor& message_descriptor,
     std::vector<const Message* absl_nonnull> messages,
     std::optional<DataSlice> itemid, std::optional<DataSlice> schema,
-    const ExtensionMap* absl_nullable extension_map,
+    const ExtensionMap* absl_nullable extension_map, FromProtoOptions options,
     internal::TrampolineExecutor& executor, std::optional<DataSlice>& result);
 
 // Returns a rank-1 DataSlice of Lists converted from a repeated message field
@@ -412,7 +442,8 @@ absl::Status ListFromProtoRepeatedMessageField(
     const std::optional<DataSlice>& parent_itemid,
     const std::optional<DataSlice>& parent_schema,
     const ExtensionMap* absl_nullable parent_extension_map,
-    internal::TrampolineExecutor& executor, std::optional<DataSlice>& result) {
+    FromProtoOptions options, internal::TrampolineExecutor& executor,
+    std::optional<DataSlice>& result) {
   bool is_empty = true;
   arolla::DenseArrayBuilder<arolla::Unit> lists_mask_builder(
       parent_messages.size());
@@ -467,7 +498,7 @@ absl::Status ListFromProtoRepeatedMessageField(
   RETURN_IF_ERROR(FromProtoMessageBreakRecursion(
       db, *field_descriptor.message_type(), std::move(flat_child_messages),
       std::move(flat_items_itemid), std::move(items_schema), extension_map,
-      executor, vars->flat_items));
+      options, executor, vars->flat_items));
 
   executor.Enqueue([db = db, vars = std::move(vars),
                     &result]() -> absl::Status {
@@ -494,7 +525,7 @@ absl::StatusOr<std::optional<DataSlice>> ListFromProtoRepeatedPrimitiveField(
     absl::string_view field_name, const FieldDescriptor& field_descriptor,
     absl::Span<const Message* absl_nonnull const> parent_messages,
     const std::optional<DataSlice>& parent_itemid,
-    const std::optional<DataSlice>& parent_schema) {
+    const std::optional<DataSlice>& parent_schema, FromProtoOptions options) {
   auto to_slice = [&]<typename T, typename U>()
       -> absl::StatusOr<std::optional<DataSlice>> {
     int64_t num_items = 0;
@@ -536,33 +567,12 @@ absl::StatusOr<std::optional<DataSlice>> ListFromProtoRepeatedPrimitiveField(
 
     ASSIGN_OR_RETURN(auto items_shape, std::move(shape_builder).Build());
     ASSIGN_OR_RETURN(
-        auto items,
-        DataSlice::Create(internal::DataSliceImpl::Create(
-                              std::move(flat_items_builder).Build()),
-                          std::move(items_shape),
-                          internal::DataItem(schema::GetDType<T>())));
-    if (schema.has_value()) {
-      ASSIGN_OR_RETURN(auto items_schema, GetPrimitiveListItemsSchema(schema));
-      if (items_schema.has_value()) {
-        // We could probably improve performance by using the correct backing
-        // DenseArray type based on `schema` instead of casting afterward, but
-        // that has a lot more cases to handle, and only has an effect if the
-        // user provides an explicit schema that disagrees with the proto field
-        // schemas, which should be rare.
-        //
-        // `validate_schema` is a no-op for primitives, so we disable it.
-        ASSIGN_OR_RETURN(items, CastToExplicitForProtoPrimitive(
-                                    std::move(items), items_schema->item()));
-      }
-    } else {
-      ASSIGN_OR_RETURN(
-          auto schema_item,
-          SchemaItemFromPrimitiveFieldKodaOptions(field_descriptor));
-      if (schema_item.has_value()) {
-        ASSIGN_OR_RETURN(items, CastToExplicitForProtoPrimitive(
-                                    std::move(items), std::move(*schema_item)));
-      }
-    }
+        DataSlice items,
+        MakeProtoPrimitiveSlice(
+            internal::DataSliceImpl::Create(
+                std::move(flat_items_builder).Build()),
+            std::move(items_shape), schema::GetDType<T>(), field_descriptor,
+            schema, schema::kListItemsSchemaAttr, options));
 
     ASSIGN_OR_RETURN(
         auto lists_mask,
@@ -618,8 +628,8 @@ absl::Status FromProtoMessageField(
     const std::optional<DataSlice>& parent_itemid,
     const std::optional<DataSlice>& parent_schema,
     const ExtensionMap* absl_nullable parent_extension_map,
-    bool ignore_field_presence, internal::TrampolineExecutor& executor,
-    std::optional<DataSlice>& result) {
+    bool ignore_field_presence, FromProtoOptions options,
+    internal::TrampolineExecutor& executor, std::optional<DataSlice>& result) {
   bool is_empty = true;
   arolla::DenseArrayBuilder<arolla::Unit> mask_builder(parent_messages.size());
   std::vector<const Message* absl_nonnull> packed_child_messages;
@@ -672,8 +682,8 @@ absl::Status FromProtoMessageField(
 
   RETURN_IF_ERROR(FromProtoMessageBreakRecursion(
       db, *field_descriptor.message_type(), std::move(packed_child_messages),
-      std::move(packed_itemid), std::move(schema), extension_map, executor,
-      vars->packed_values));
+      std::move(packed_itemid), std::move(schema), extension_map, options,
+      executor, vars->packed_values));
 
   executor.Enqueue([vars = std::move(vars), &result]() -> absl::Status {
     ASSIGN_OR_RETURN(result, ops::InverseSelect(std::move(*vars->packed_values),
@@ -691,7 +701,7 @@ absl::StatusOr<std::optional<DataSlice>> FromProtoPrimitiveField(
     absl::Span<const Message* absl_nonnull const> parent_messages,
     const std::optional<DataSlice>& parent_schema,
     const std::optional<DataSlice>& parent_schema_metadata,
-    bool ignore_field_presence = false) {
+    bool ignore_field_presence, FromProtoOptions options) {
   // Populate the field default value if requested.
   if (field_descriptor.has_default_value() && !parent_schema.has_value()) {
     DCHECK(parent_schema_metadata.has_value());
@@ -722,37 +732,11 @@ absl::StatusOr<std::optional<DataSlice>> FromProtoPrimitiveField(
       return std::nullopt;
     }
 
-    ASSIGN_OR_RETURN(
-        DataSlice result,
-        DataSlice::Create(
-            internal::DataSliceImpl::Create(std::move(builder).Build()),
-            DataSlice::JaggedShape::FlatFromSize(parent_messages.size()),
-            internal::DataItem(schema::GetDType<T>())));
-    if (parent_schema.has_value()) {
-      ASSIGN_OR_RETURN(auto schema,
-                       GetChildAttrSchema(parent_schema, attr_name));
-      if (schema.has_value() && schema->item() != schema::kObject) {
-        // We could probably improve performance by using the correct backing
-        // DenseArray type based on `schema` instead of casting afterward, but
-        // that has a lot more cases to handle, and only has an effect if the
-        // user provides an explicit schema that disagrees with the proto field
-        // schemas, which should be rare.
-        //
-        // `validate_schema` is a no-op for primitives, so we disable it.
-        return CastToExplicitForProtoPrimitive(std::move(result),
-                                               schema->item());
-      }
-    } else {
-      ASSIGN_OR_RETURN(
-          auto schema_item,
-          SchemaItemFromPrimitiveFieldKodaOptions(field_descriptor));
-      if (schema_item.has_value()) {
-        // `validate_schema` is a no-op for primitives, so we disable it.
-        return CastToExplicitForProtoPrimitive(std::move(result),
-                                               std::move(*schema_item));
-      }
-    }
-    return std::move(result);
+    return MakeProtoPrimitiveSlice(
+        internal::DataSliceImpl::Create(std::move(builder).Build()),
+        DataSlice::JaggedShape::FlatFromSize(parent_messages.size()),
+        schema::GetDType<T>(), field_descriptor, parent_schema, attr_name,
+        options);
   };
 
   switch (field_descriptor.cpp_type()) {
@@ -825,7 +809,8 @@ absl::Status DictFromProtoMapField(
     const std::optional<DataSlice>& parent_itemid,
     const std::optional<DataSlice>& parent_schema,
     const ExtensionMap* absl_nullable parent_extension_map,
-    internal::TrampolineExecutor& executor, std::optional<DataSlice>& result) {
+    FromProtoOptions options, internal::TrampolineExecutor& executor,
+    std::optional<DataSlice>& result) {
   bool is_empty = true;
   arolla::DenseArrayBuilder<arolla::Unit> dicts_mask_builder(
       parent_messages.size());
@@ -889,20 +874,20 @@ absl::Status DictFromProtoMapField(
       FromProtoPrimitiveField(schema::kDictKeysSchemaAttr,
                               *map_item_descriptor.map_key(),
                               flat_item_messages, vars->schema, std::nullopt,
-                              /*ignore_field_presence=*/true));
+                              /*ignore_field_presence=*/true, options));
   if (map_item_descriptor.map_value()->message_type()) {
     RETURN_IF_ERROR(FromProtoMessageField(
         db, schema::kDictValuesSchemaAttr, "values",
         *map_item_descriptor.map_value(), flat_item_messages, flat_items_itemid,
-        vars->schema, extension_map,
-        /*ignore_field_presence=*/true, executor, vars->flat_values));
+        vars->schema, extension_map, /*ignore_field_presence=*/true, options,
+        executor, vars->flat_values));
   } else {
     ASSIGN_OR_RETURN(
         vars->flat_values,
         FromProtoPrimitiveField(schema::kDictValuesSchemaAttr,
                                 *map_item_descriptor.map_value(),
                                 flat_item_messages, vars->schema, std::nullopt,
-                                /*ignore_field_presence=*/true));
+                                /*ignore_field_presence=*/true, options));
   }
 
   executor.Enqueue([db = db, vars = std::move(vars),
@@ -942,36 +927,39 @@ absl::Status FromProtoField(
     const std::optional<DataSlice>& parent_schema,
     const std::optional<DataSlice>& parent_schema_metadata,
     const ExtensionMap* absl_nullable parent_extension_map,
-    bool ignore_field_presence, internal::TrampolineExecutor& executor,
-    std::optional<DataSlice>& result) {
+    bool ignore_field_presence, FromProtoOptions options,
+    internal::TrampolineExecutor& executor, std::optional<DataSlice>& result) {
   if (field_descriptor.is_map()) {
     return DictFromProtoMapField(db, attr_name, field_name, field_descriptor,
                                  parent_messages, parent_itemid, parent_schema,
-                                 parent_extension_map, executor, result);
+                                 parent_extension_map, options, executor,
+                                 result);
   } else if (field_descriptor.is_repeated()) {
     if (field_descriptor.message_type() != nullptr) {
       return ListFromProtoRepeatedMessageField(
           db, attr_name, field_name, field_descriptor, parent_messages,
-          parent_itemid, parent_schema, parent_extension_map, executor, result);
+          parent_itemid, parent_schema, parent_extension_map, options, executor,
+          result);
     } else {
-      ASSIGN_OR_RETURN(result,
-                       ListFromProtoRepeatedPrimitiveField(
-                           db, attr_name, field_name, field_descriptor,
-                           parent_messages, parent_itemid, parent_schema));
+      ASSIGN_OR_RETURN(
+          result, ListFromProtoRepeatedPrimitiveField(
+                      db, attr_name, field_name, field_descriptor,
+                      parent_messages, parent_itemid, parent_schema, options));
       return absl::OkStatus();
     }
   } else {
     if (field_descriptor.message_type() != nullptr) {
-      return FromProtoMessageField(db, attr_name, field_name, field_descriptor,
-                                   parent_messages, parent_itemid,
-                                   parent_schema, parent_extension_map,
-                                   ignore_field_presence, executor, result);
+      return FromProtoMessageField(
+          db, attr_name, field_name, field_descriptor, parent_messages,
+          parent_itemid, parent_schema, parent_extension_map,
+          ignore_field_presence, options, executor, result);
     } else {
       ASSIGN_OR_RETURN(result,
                        FromProtoPrimitiveField(
                            attr_name, field_descriptor, parent_messages,
                            parent_schema, parent_schema_metadata,
-                           /*ignore_field_presence=*/ignore_field_presence));
+                           /*ignore_field_presence=*/ignore_field_presence,
+                           options));
       return absl::OkStatus();
     }
   }
@@ -999,7 +987,7 @@ absl::Status FromProtoMessage(
     absl::Span<const Message* absl_nonnull const> messages,
     const std::optional<DataSlice>& itemid,
     const std::optional<DataSlice>& schema,
-    const ExtensionMap* absl_nullable extension_map,
+    const ExtensionMap* absl_nullable extension_map, FromProtoOptions options,
     internal::TrampolineExecutor& executor, std::optional<DataSlice>& result) {
   DCHECK(!messages.empty());
 
@@ -1112,7 +1100,7 @@ absl::Status FromProtoMessage(
         *field_vars.field_descriptor, messages, itemid,
         field_vars.is_non_schema_extension ? std::nullopt : schema,
         allocated_schema_metadata, extension_map,
-        /*ignore_field_presence=*/false, executor, field_vars.value));
+        /*ignore_field_presence=*/false, options, executor, field_vars.value));
   }
 
   executor.Enqueue([db = db, vars = std::move(vars),
@@ -1166,14 +1154,14 @@ absl::Status FromProtoMessageBreakRecursion(
     const absl_nonnull DataBagPtr& db, const Descriptor& message_descriptor,
     std::vector<const Message* absl_nonnull> messages,
     std::optional<DataSlice> itemid, std::optional<DataSlice> schema,
-    const ExtensionMap* absl_nullable extension_map,
+    const ExtensionMap* absl_nullable extension_map, FromProtoOptions options,
     internal::TrampolineExecutor& executor, std::optional<DataSlice>& result) {
   executor.Enqueue([db = db, message_descriptor = &message_descriptor,
                     messages = std::move(messages), itemid = std::move(itemid),
-                    schema = std::move(schema), extension_map, &executor,
-                    &result]() -> absl::Status {
+                    schema = std::move(schema), extension_map, options,
+                    &executor, &result]() -> absl::Status {
     return FromProtoMessage(db, *message_descriptor, messages, itemid, schema,
-                            extension_map, executor, result);
+                            extension_map, options, executor, result);
   });
   return absl::OkStatus();
 }
@@ -1185,7 +1173,7 @@ absl::StatusOr<DataSlice> FromProto(
     absl::Span<const Message* absl_nonnull const> messages,
     absl::Span<const absl::string_view> extensions,
     const std::optional<DataSlice>& itemid,
-    const std::optional<DataSlice>& schema) {
+    const std::optional<DataSlice>& schema, FromProtoOptions options) {
   if (schema.has_value()) {
     RETURN_IF_ERROR(schema->VerifyIsSchema());
     if (schema->GetBag() != db) {
@@ -1222,7 +1210,7 @@ absl::StatusOr<DataSlice> FromProto(
   std::optional<DataSlice> result;
   RETURN_IF_ERROR(internal::TrampolineExecutor::Run([&](auto& executor) {
     return FromProtoMessage(db, *message_descriptor, messages, itemid, schema,
-                            &extension_map, executor, result);
+                            &extension_map, options, executor, result);
   }));
   return std::move(*result);
 }

@@ -80,6 +80,7 @@ cc_library(
         "//koladata/internal:object_id",
         "//koladata/internal:schema_attrs",
         "//koladata/internal/op_utils:trampoline_executor",
+        "//koladata/proto:from_proto",
         "//py/koladata/base:boxing",
         "//py/koladata/base:py_proto_utils",
         "//py/koladata/base:pybind11_protobuf_wrapper",

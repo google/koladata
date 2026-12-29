@@ -32,6 +32,13 @@
 
 namespace koladata {
 
+struct FromProtoOptions {
+  // If true, when converting under an OBJECT schema, primitive fields,
+  // repeated primitive list items, and map keys/values also receive OBJECT
+  // schema instead of keeping their concrete primitive schemas.
+  bool deep_object_schema = false;
+};
+
 // Converts a list of proto messages of the same type to a rank-1 DataSlice.
 //
 // Messages, primitive fields, repeated fields, and maps are converted to
@@ -56,7 +63,10 @@ namespace koladata {
 // message structure, and the result schema's itemid will be computed
 // deterministically from the proto message descriptor's fully-qualified name.
 // If `schema` is an OBJECT schema, then the result will be the same as if
-// `schema` were nullopt, but converted to OBJECT recursively.
+// `schema` were nullopt, but converted to OBJECT recursively; if
+// `options.deep_object_schema` is true, primitive fields, repeated primitive
+// list items, and map keys/values also receive OBJECT schema instead of
+// keeping their concrete primitive schemas.
 //
 // If `schema` is an entity schema, the set of attr names on that schema is the
 // set of fields and extensions that are converted, in addition to the
@@ -89,7 +99,8 @@ absl::StatusOr<DataSlice> FromProto(
     absl::Span<const ::google::protobuf::Message* absl_nonnull const> messages,
     absl::Span<const std::string_view> extensions = {},
     const std::optional<DataSlice>& itemids = std::nullopt,
-    const std::optional<DataSlice>& schema = std::nullopt);
+    const std::optional<DataSlice>& schema = std::nullopt,
+    FromProtoOptions options = {});
 
 // Same as above, but the result uses a new immutable DataBag, and if possible,
 // that DataBag is forked from schema->GetBag() to avoid a schema extraction.

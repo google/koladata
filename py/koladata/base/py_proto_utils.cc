@@ -42,7 +42,7 @@ absl::StatusOr<DataSlice> FromProtoObjects(
     const absl_nonnull DataBagPtr& db, const std::vector<PyObject*>& py_objects,
     absl::Span<const absl::string_view> extensions,
     const std::optional<DataSlice>& itemid,
-    const std::optional<DataSlice>& schema) {
+    const std::optional<DataSlice>& schema, FromProtoOptions options) {
   arolla::python::DCheckPyGIL();
 
   // Hold strong references to the Python proto objects in the outer function
@@ -89,8 +89,9 @@ absl::StatusOr<DataSlice> FromProtoObjects(
     // before `proto_holders` (in the outer scope) destructs and calls
     // `Py_DECREF`.
     arolla::python::ReleasePyGIL release_gil;
-    ASSIGN_OR_RETURN(DataSlice dense_result,
-                     FromProto(db, message_ptrs, extensions, itemid, schema));
+    ASSIGN_OR_RETURN(
+        DataSlice dense_result,
+        FromProto(db, message_ptrs, extensions, itemid, schema, options));
     return ops::InverseSelect(dense_result, message_mask);
   }
 }

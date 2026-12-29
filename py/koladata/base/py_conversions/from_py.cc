@@ -56,6 +56,7 @@
 #include "koladata/internal/schema_attrs.h"
 #include "koladata/internal/slice_builder.h"
 #include "koladata/object_factories.h"
+#include "koladata/proto/from_proto.h"
 #include "koladata/shape_utils.h"
 #include "koladata/uuid_utils.h"
 #include "py/arolla/abc/py_qvalue.h"
@@ -1400,9 +1401,11 @@ class FromPyConverter {
       itemid = itemid->Flatten();
     }
 
-    ASSIGN_OR_RETURN(DataSlice proto_slice,
-                     FromProtoObjects(GetBag(), py_objects, /*extensions=*/{},
-                                      /*itemid=*/itemid, /*schema=*/schema));
+    ASSIGN_OR_RETURN(
+        DataSlice proto_slice,
+        FromProtoObjects(GetBag(), py_objects, /*extensions=*/{},
+                         /*itemid=*/itemid, /*schema=*/schema,
+                         FromProtoOptions{.deep_object_schema = true}));
 
     ASSIGN_OR_RETURN(result, proto_slice.Reshape(std::move(cur_shape)));
     return absl::OkStatus();

@@ -299,6 +299,14 @@ def _get_schema_like_proto():
   ).eval()
 
 
+def _expected_proto_text_schema(schema):
+  return (
+      schema_constants.OBJECT
+      if schema == schema_constants.OBJECT
+      else schema_constants.STRING
+  )
+
+
 class FromPyTest(parameterized.TestCase):
 
   @parameterized.named_parameters([
@@ -2094,7 +2102,10 @@ assigned schema: ENTITY(a=FLOAT32)"""),
 
     self.assertEqual(x.some_text, 'thing 1')
     self.assertEqual(x.some_float, 1.0)
-    testing.assert_equal(x.message_b_list[:].text.no_bag(), ds(['a', 'b', 'c']))
+    testing.assert_equal(
+        x.message_b_list[:].text.no_bag(),
+        ds(['a', 'b', 'c'], _expected_proto_text_schema(schema)),
+    )
     testing.assert_equivalent(x.get_schema(), schema)
 
   def test_single_proto_auto_schema(self):
@@ -2126,7 +2137,10 @@ assigned schema: ENTITY(a=FLOAT32)"""),
 
     self.assertEqual(x.some_text, 'thing 1')
     self.assertEqual(x.some_float, 1.0)
-    testing.assert_equal(x.message_b_list[:].text.no_bag(), ds(['a', 'b', 'c']))
+    testing.assert_equal(
+        x.message_b_list[:].text.no_bag(),
+        ds(['a', 'b', 'c'], _expected_proto_text_schema(schema)),
+    )
     self.assertCountEqual(
         attrs.dir(x),
         [
@@ -2160,7 +2174,10 @@ assigned schema: ENTITY(a=FLOAT32)"""),
     self.assertEqual(x.S[1].some_float, 1.0)
     testing.assert_equal(
         x.S[:].message_b_list[:].text.no_bag(),
-        ds([['a', 'b', 'c'], ['a', 'b', 'c']]),
+        ds(
+            [['a', 'b', 'c'], ['a', 'b', 'c']],
+            _expected_proto_text_schema(schema),
+        ),
     )
 
   def test_list_of_different_protos_with_object_schema(self):
@@ -2182,7 +2199,7 @@ assigned schema: ENTITY(a=FLOAT32)"""),
     self.assertEqual(x.S[0].some_float, 1.0)
     testing.assert_equal(
         x.S[0].message_b_list[:].text.no_bag(),
-        ds(['a', 'b', 'c']),
+        ds(['a', 'b', 'c'], schema_constants.OBJECT),
     )
 
   def test_list_of_different_protos_with_superset_schema(self):
@@ -2229,7 +2246,7 @@ assigned schema: ENTITY(a=FLOAT32)"""),
     self.assertEqual(x.S[1].some_float, 2.0)
     testing.assert_equal(
         x.S[:].message_b_list[:].text.no_bag(),
-        ds([['a', 'b', 'c'], ['a', 'b', 'c']]),
+        ds([['a', 'b', 'c'], ['a', 'b', 'c']], schema_constants.OBJECT),
     )
 
   @parameterized.named_parameters(
@@ -2259,7 +2276,8 @@ assigned schema: ENTITY(a=FLOAT32)"""),
     self.assertEqual(x['a'].some_float, 1.0)
     self.assertEqual(x['b'].some_float, 1.0)
     testing.assert_equal(
-        x['a'].message_b_list[:].text.no_bag(), ds(['a', 'b', 'c'])
+        x['a'].message_b_list[:].text.no_bag(),
+        ds(['a', 'b', 'c'], _expected_proto_text_schema(schema)),
     )
 
   def test_dict_of_protos_mixed_with_dataclasses(self):
@@ -2269,7 +2287,8 @@ assigned schema: ENTITY(a=FLOAT32)"""),
     self.assertEqual(x['a'].some_float, 1.0)
     self.assertEqual(x['b'].some_float, 2.0)
     testing.assert_equal(
-        x['a'].message_b_list[:].text.no_bag(), ds(['a', 'b', 'c'])
+        x['a'].message_b_list[:].text.no_bag(),
+        ds(['a', 'b', 'c'], schema_constants.OBJECT),
     )
 
   @parameterized.named_parameters(
@@ -2304,7 +2323,8 @@ assigned schema: ENTITY(a=FLOAT32)"""),
     self.assertEqual(x.a.some_float, 1.0)
     self.assertEqual(x.b.some_float, 1.0)
     testing.assert_equal(
-        x.a.message_b_list[:].text.no_bag(), ds(['a', 'b', 'c'])
+        x.a.message_b_list[:].text.no_bag(),
+        ds(['a', 'b', 'c'], _expected_proto_text_schema(schema)),
     )
 
   def test_protos_cannot_be_mixed_with_other_types_with_schema(self):
@@ -2324,6 +2344,57 @@ assigned schema: ENTITY(a=FLOAT32)"""),
       _ = from_py(
           [_create_obj_like_proto(), _create_test_proto()], schema=schema
       )
+
+  def test_proto_deep_object_schema(self):
+    msg = test_pb2.MessageC(
+        int32_field=10,
+        message_field=test_pb2.MessageC(int32_field=20),
+        repeated_int32_field=[1, 2],
+        repeated_message_field=[test_pb2.MessageC(int32_field=30)],
+        map_int32_int32_field={1: 2},
+        map_int32_message_field={3: test_pb2.MessageC(int32_field=40)},
+    )
+    expected = fns.obj(
+        int32_field=ds(10, schema_constants.OBJECT),
+        message_field=fns.obj(int32_field=ds(20, schema_constants.OBJECT)),
+        repeated_int32_field=fns.obj(
+            fns.list([1, 2], item_schema=schema_constants.OBJECT)
+        ),
+        repeated_message_field=fns.obj(
+            fns.list(
+                [fns.obj(int32_field=ds(30, schema_constants.OBJECT))],
+                item_schema=schema_constants.OBJECT,
+            )
+        ),
+        map_int32_int32_field=fns.obj(
+            fns.dict(
+                {1: 2},
+                key_schema=schema_constants.OBJECT,
+                value_schema=schema_constants.OBJECT,
+            )
+        ),
+        map_int32_message_field=fns.obj(
+            fns.dict(
+                {3: fns.obj(int32_field=ds(40, schema_constants.OBJECT))},
+                key_schema=schema_constants.OBJECT,
+                value_schema=schema_constants.OBJECT,
+            )
+        ),
+    )
+    testing.assert_equivalent(
+        from_py(msg, schema=schema_constants.OBJECT), expected
+    )
+    testing.assert_equivalent(
+        from_py([msg, copy.deepcopy(msg)], schema=schema_constants.OBJECT),
+        fns.obj(
+            fns.list([expected, expected], item_schema=schema_constants.OBJECT)
+        ),
+    )
+
+    # Nested proto inside an OBJECT field of a typed entity schema.
+    holder_schema = kde.schema.new_schema(meta=schema_constants.OBJECT).eval()
+    holder = from_py({'meta': msg}, schema=holder_schema)
+    testing.assert_equivalent(holder, holder_schema.new(meta=expected))
 
   def test_item_id(self):
     with self.subTest('list'):

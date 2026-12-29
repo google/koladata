@@ -51,6 +51,7 @@ namespace {
 
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
+using ::koladata::testing::IsDeepEquivalentTo;
 using ::koladata::testing::IsEquivalentTo;
 using ::google::protobuf::TextFormat;
 using ::testing::UnorderedElementsAre;
@@ -632,6 +633,114 @@ TEST(FromProtoTest, ObjectSchema) {
                       *DataSlice::JaggedShape::Edge::FromUniformGroups(1, 3),
                   }),
                   schema::kInt32, db))));
+}
+
+TEST(FromProtoTest, DeepObjectSchema) {
+  testing::ExampleMessage message;
+  CHECK(TextFormat::ParseFromString(
+      R"pb(
+        int32_field: 10
+        string_field: "bar"
+        message_field { int32_field: 70 }
+        repeated_int32_field: [ 1, 2, 3 ]
+        repeated_message_field { int32_field: 80 }
+        map_int32_int32_field { key: 1 value: 2 }
+        map_int32_message_field {
+          key: 5
+          value { string_field: "v" }
+        }
+      )pb",
+      &message));
+
+  auto expected_db = DataBag::EmptyMutable();
+  ASSERT_OK_AND_ASSIGN(
+      auto expected_message_field,
+      ObjectCreator::FromAttrs(expected_db, {"int32_field"},
+                               {test::DataItem(70, schema::kObject)}));
+  ASSERT_OK_AND_ASSIGN(
+      auto expected_repeated_int32,
+      CreateNestedList(expected_db,
+                       test::DataSlice<int32_t>({1, 2, 3}, schema::kObject)));
+  ASSERT_OK_AND_ASSIGN(expected_repeated_int32,
+                       expected_repeated_int32.EmbedSchema());
+  ASSERT_OK_AND_ASSIGN(
+      auto expected_repeated_msg_items,
+      ObjectCreator::Shaped(expected_db, DataSlice::JaggedShape::FlatFromSize(1),
+                            {"int32_field"},
+                            {test::DataSlice<int32_t>({80}, schema::kObject)}));
+  ASSERT_OK_AND_ASSIGN(
+      auto expected_repeated_message,
+      CreateNestedList(expected_db, expected_repeated_msg_items));
+  ASSERT_OK_AND_ASSIGN(expected_repeated_message,
+                       expected_repeated_message.EmbedSchema());
+  ASSERT_OK_AND_ASSIGN(
+      auto expected_map_int32_int32,
+      CreateDictShaped(expected_db, DataSlice::JaggedShape::Empty(),
+                       test::DataSlice<int32_t>({1}, schema::kObject),
+                       test::DataSlice<int32_t>({2}, schema::kObject)));
+  ASSERT_OK_AND_ASSIGN(expected_map_int32_int32,
+                       expected_map_int32_int32.EmbedSchema());
+  ASSERT_OK_AND_ASSIGN(
+      auto expected_map_msg_vals,
+      ObjectCreator::Shaped(
+          expected_db, DataSlice::JaggedShape::FlatFromSize(1),
+          {"string_field"},
+          {test::DataSlice<arolla::Text>({"v"}, schema::kObject)}));
+  ASSERT_OK_AND_ASSIGN(
+      auto expected_map_int32_message,
+      CreateDictShaped(expected_db, DataSlice::JaggedShape::Empty(),
+                       test::DataSlice<int32_t>({5}, schema::kObject),
+                       expected_map_msg_vals));
+  ASSERT_OK_AND_ASSIGN(expected_map_int32_message,
+                       expected_map_int32_message.EmbedSchema());
+  ASSERT_OK_AND_ASSIGN(
+      auto expected,
+      ObjectCreator::FromAttrs(
+          expected_db,
+          {"int32_field", "string_field", "message_field",
+           "repeated_int32_field", "repeated_message_field",
+           "map_int32_int32_field", "map_int32_message_field"},
+          {test::DataItem(10, schema::kObject),
+           test::DataItem(arolla::Text("bar"), schema::kObject),
+           expected_message_field, expected_repeated_int32,
+           expected_repeated_message, expected_map_int32_int32,
+           expected_map_int32_message}));
+
+  auto db = DataBag::EmptyMutable();
+  ASSERT_OK_AND_ASSIGN(
+      auto result,
+      FromProto(db, {&message}, {}, std::nullopt, test::Schema(schema::kObject),
+                FromProtoOptions{.deep_object_schema = true}));
+  ASSERT_OK_AND_ASSIGN(result, result.Reshape(DataSlice::JaggedShape::Empty()));
+  EXPECT_THAT(result,
+              IsDeepEquivalentTo(expected, {.schemas_equality = true}));
+
+  // Typed entity schema with OBJECT sub-fields also converts those sub-fields
+  // to deep OBJECT.
+  auto entity_db = DataBag::EmptyMutable();
+  auto entity_schema = test::EntitySchema(
+      {"int32_field", "message_field", "repeated_int32_field",
+       "map_int32_int32_field"},
+      {test::Schema(schema::kInt64), test::Schema(schema::kObject),
+       test::Schema(schema::kObject), test::Schema(schema::kObject)},
+      entity_db);
+  ASSERT_OK_AND_ASSIGN(
+      auto expected_entity,
+      EntityCreator::FromAttrs(
+          expected_db,
+          {"int32_field", "message_field", "repeated_int32_field",
+           "map_int32_int32_field"},
+          {test::DataItem(int64_t{10}, schema::kInt64), expected_message_field,
+           expected_repeated_int32, expected_map_int32_int32},
+          entity_schema));
+  ASSERT_OK_AND_ASSIGN(
+      auto entity_result,
+      FromProto(entity_db, {&message}, {}, std::nullopt, entity_schema,
+                FromProtoOptions{.deep_object_schema = true}));
+  ASSERT_OK_AND_ASSIGN(entity_result,
+                       entity_result.Reshape(DataSlice::JaggedShape::Empty()));
+  EXPECT_THAT(entity_result,
+              IsDeepEquivalentTo(expected_entity, {.schemas_equality = true}));
 }
 
 TEST(FromProtoTest, ExplicitSchema) {
