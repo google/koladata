@@ -2360,7 +2360,11 @@ TEST(DataBagTest, MergeInplace) {
 TEST(DataBagTest, MergeInplaceIntoEmptyDoesNotShareUnfrozenParent) {
   DataBagImplPtr parent = DataBagImpl::CreateEmptyDatabag();
   DataItem obj(AllocateSingleObject());
+  DataSliceImpl big_objs = DataSliceImpl::AllocateEmptyObjects(4);
   ASSERT_OK(parent->SetAttr(obj, "x", DataItem(1)));
+  ASSERT_OK(parent->SetAttr(big_objs, "x",
+                            DataSliceImpl::Create({DataItem(1), DataItem(2),
+                                                   DataItem(3), DataItem(4)})));
 
   // Freeze a pristine fork while `parent` remains unfrozen.
   DataBagImplPtr frozen_fork = parent->PartiallyPersistentFork();
@@ -2369,10 +2373,19 @@ TEST(DataBagTest, MergeInplaceIntoEmptyDoesNotShareUnfrozenParent) {
   DataBagImplPtr dst = DataBagImpl::CreateEmptyDatabag();
   ASSERT_OK(dst->MergeInplace(*frozen_fork, MergeOptions{}));
   EXPECT_FALSE(dst->IsPristine());
+  dst->Freeze();
+  ASSERT_OK_AND_ASSIGN(auto extracted, dst->ExtractContent());
 
-  // Mutating `parent` must not affect `dst`.
+  // Mutating `parent` must not affect `dst` or its extracted content.
   ASSERT_OK(parent->SetAttr(obj, "x", DataItem(2)));
+  ASSERT_OK(
+      parent->SetAttr(big_objs, "x",
+                      DataSliceImpl::Create({DataItem(10), DataItem(20),
+                                             DataItem(30), DataItem(40)})));
   EXPECT_THAT(dst->GetAttr(obj, "x"), IsOkAndHolds(DataItem(1)));
+  EXPECT_THAT(dst->GetAttr(big_objs, "x"),
+              IsOkAndHolds(ElementsAre(1, 2, 3, 4)));
+  EXPECT_THAT(extracted.attrs["x"].allocs[0].values, ElementsAre(1, 2, 3, 4));
 }
 
 TEST(DataBagTest, StatisticsAdds) {

@@ -960,9 +960,8 @@ class DataBagImpl : public arolla::RefcountedBase {
   absl::Status IterateOverBigAllocsWithNewData(
       const DataBagImpl& other,
       absl::FunctionRef<absl::Status(BigAllocNewData)> callback) const;
-  // Merges `data` from `other` into `this_collection` according to `options`.
-  absl::Status MergeBigAllocCollection(const DataBagImpl& other,
-                                       const BigAllocNewData& data,
+  // Merges `data` into `this_collection` according to `options`.
+  absl::Status MergeBigAllocCollection(const BigAllocNewData& data,
                                        const MergeOptions& options,
                                        SourceCollection& this_collection) const;
 

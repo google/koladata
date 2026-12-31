@@ -3739,8 +3739,8 @@ absl::Status DataBagImpl::IterateOverBigAllocsWithNewData(
 }
 
 absl::Status DataBagImpl::MergeBigAllocCollection(
-    const DataBagImpl& other, const BigAllocNewData& data,
-    const MergeOptions& options, SourceCollection& this_collection) const {
+    const BigAllocNewData& data, const MergeOptions& options,
+    SourceCollection& this_collection) const {
   if (data.this_dense_sources.empty() && data.this_sparse_sources.empty()) {
     this_collection.lookup_parent = false;
     if (!data.other_dense_sources.empty()) {
@@ -3761,7 +3761,7 @@ absl::Status DataBagImpl::MergeBigAllocCollection(
       if (other_source_collection_copy.const_dense_source == nullptr ||
           !data.other_sparse_sources.empty() ||
           (other_source_collection_copy.const_dense_source->IsMutable() &&
-           !other.IsFrozen())) {
+           !data.other_db.IsFrozen())) {
         RETURN_IF_ERROR(data.other_db.CreateMutableDenseSource(
             other_source_collection_copy, data.alloc, data.attr_name,
             // QType is not needed if dense source is present
@@ -3847,7 +3847,7 @@ absl::Status DataBagImpl::MergeBigAllocInplace(const DataBagImpl& other,
       other, [&](BigAllocNewData data) -> absl::Status {
         SourceCollection& this_collection =
             GetOrCreateSourceCollection(data.alloc, data.attr_name);
-        return MergeBigAllocCollection(other, data, options, this_collection);
+        return MergeBigAllocCollection(data, options, this_collection);
       });
 }
 
@@ -3882,7 +3882,7 @@ absl::Status DataBagImpl::AddBigAllocOverwritingUpdate(
         // looked up in parent of `this` DataBag.
         // Note that `this` DataBag is `pristine`.
         new_collection = SourceCollection{.lookup_parent = true};
-        return MergeBigAllocCollection(other, data, options, new_collection);
+        return MergeBigAllocCollection(data, options, new_collection);
       });
 }
 
